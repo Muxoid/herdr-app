@@ -17,3 +17,6 @@ AGENTS.md
 # Python caches from mod helpers
 __pycache__/
 *.pyc
+
+# Per-layout runtime state
+layouts/.state/

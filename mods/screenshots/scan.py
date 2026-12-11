@@ -61,7 +61,7 @@ def image_dims(path):
     return 0, 0
 
 
-def scan_dir(folder, source, out, seen, depth=0):
+def scan_dir(folder, source, out, seen, depth=0, inside=False):
     if not folder or not os.path.isdir(folder):
         return
     try:
@@ -92,7 +92,10 @@ def scan_dir(folder, source, out, seen, depth=0):
                     "ext": ext,
                 })
             elif depth > 0 and e.is_dir(follow_symlinks=False) and e.name.lower() in ("screenshots", "shots"):
-                scan_dir(e.path, source, out, seen, depth - 1)
+                # A screenshots folder's own subfolders count too (e.g. screenshots/screenshots-cache/).
+                scan_dir(e.path, source, out, seen, 1, inside=True)
+            elif inside and depth > 0 and e.is_dir(follow_symlinks=False):
+                scan_dir(e.path, source, out, seen, depth - 1, inside=True)
         except OSError:
             continue
 
