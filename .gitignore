@@ -1,0 +1,19 @@
+# Runtime state the app rewrites constantly
+herdr-app.sock
+telemetry/
+data/
+backups/
+view.json
+window.json
+seen.json
+shared.json
+update-notes.json
+update-notes-media/
+
+# Type stubs and docs the app regenerates on every update
+*.d.ts
+AGENTS.md
+
+# Python caches from mod helpers
+__pycache__/
+*.pyc

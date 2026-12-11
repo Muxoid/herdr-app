@@ -1,0 +1,12 @@
+{
+  "place": "none",
+  "title": "Screenshots",
+  "palette": [
+    {
+      "title": "Screenshots",
+      "command": "mod.open",
+      "args": { "name": "screenshots" },
+      "words": "images preview gallery tmp shots"
+    }
+  ]
+}
