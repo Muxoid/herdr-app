@@ -100,7 +100,7 @@ export default class Agents extends View {
     if (!this.pendingPins.length) localStorage.removeItem("pins");
     this.migratingPins = new Set();
     this.tick = 0; this.anim = false;
-    cx.timer.every(200, (cx) => { if (this.anim) { this.tick++; cx.notify(); } });
+    // No animation: avatars and borders stay still.
     cx.timer.every(30000, (cx) => cx.notify());
   }
 
@@ -230,7 +230,7 @@ export default class Agents extends View {
   // compact: a ! for blocked where a header already says "Needs you".
   status(t, a, compact = false) {
     const color = t[a.status] ?? t.dim;
-    if (a.status === "working") return div().size(7).mx(3).flex_none().bg(t.working).loop("opacity", { from: 0.25, to: 1, period: 800 });
+    if (a.status === "working") return div().size(7).mx(3).flex_none().bg(t.working);
     if (a.status === "blocked" && compact) return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
     if (a.status === "blocked") return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child("Needs you");
     // Idle: a ring; done: a dot.
@@ -371,7 +371,7 @@ export default class Agents extends View {
         .items_center()
         .gap(9)
         .when(a.focused, (el) => el.bg(t.selected))
-        .when(a.status === "working", (el) => el.child(rainbowEdge(this.tick)))
+        .when(a.status === "working", (el) => el.border_color(t.working))
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_hover((on, cx) => {

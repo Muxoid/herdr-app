@@ -9,7 +9,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { theme, settings, exec, hc, home, appHome, shared, notify } from "herdr";
 import { memberState, lanesOf, mentionsOf, timeOf, ago, postsFor, clip } from "./swarm.js";
-import { activeEdge } from "./active.js";
+import { heroesForMembers, heroSprite, heroName, FRAME_MS } from "./starwars.js";
 
 const MONO = "JetBrains Mono";
 const FIRE = "#b09270", INK = "#0a1312";
@@ -40,6 +40,9 @@ export default class AgentFlow extends View {
     this.pending = {};         // member -> { model, at }: swap requested, not applied yet
     this.read(cx);
     cx.timer.every(POLL_MS, (cx) => this.read(cx));
+    // Steps working members' attack frames; redraws only while one is working.
+    this.tick = 0; this.anyActive = false;
+    cx.timer.every(FRAME_MS, (cx) => { if (this.anyActive) { this.tick++; cx.notify(); } });
   }
 
   read(cx) {
@@ -159,6 +162,8 @@ export default class AgentFlow extends View {
     const members = swarm.members ?? {};
     const total = swarm.total ?? 0;
     const states = Object.fromEntries(Object.entries(members).map(([n, m]) => [n, memberState(m, total)]));
+    this.anyActive = Object.values(states).some((x) => x.active);
+    const heroes = heroesForMembers(Object.keys(members).sort());
     const color = { working: t.working, listening: t.accent, killed: t.blocked, waiting: t.accent, done: t.done };
 
     // Header: title, goal, state counts, age; an error from the last read in red (the shown data is the last good).
@@ -193,7 +198,6 @@ export default class AgentFlow extends View {
           : p ? (late ? `Not applied after ${Math.round(PENDING_MS / 60000)} min: check the coordinator's terminal` : `Waiting for the coordinator to swap to ${nameOfModel(p.model)}`)
           : `${nameOfModel(cur)} · click to swap model`)
         .child(text);
-      if (p && !late) chip = chip.loop("opacity", { from: 0.45, to: 1, period: 1200 });
       if (coord) return chip;
       return chip.cursor_pointer().hover((s) => s.border_color(t.accent).text_color(t.accent))
         .on_click((_e, cx) => {
@@ -242,7 +246,11 @@ export default class AgentFlow extends View {
       const stampEl = div().flex_none().px(4).h(15).flex().items_center().text_size(9).font_family(MONO).font_black()
         .border(1).border_color(c).bg(s.active ? c : "#00000000").text_color(s.active ? INK : c).child(s.state.toUpperCase());
       const cardEl = div().id(`sc-${name}`).relative().flex_none().w_full()
-        .child(v_flex().w_full().gap(3).px(7).py(5).border(2).border_color(on ? t.accent : s.active ? "#00000000" : t.border)
+        .child(h_flex().w_full().gap(7).pl(5).items_center().border(2).border_color(on ? t.accent : s.active ? c : t.border)
+          .bg(s.state === "killed" ? t.blocked + "1a" : t.surface)
+          .child(div().flex_none().tooltip(heroName((heroes[name] ?? "r2")))
+            .child(heroSprite((heroes[name] ?? "r2"), s.active ? "working" : s.state === "done" ? "done" : "idle", 44, this.tick)))
+          .child(v_flex().flex_1().min_w(0).gap(3).pr(7).py(5)
           .bg(s.state === "killed" ? t.blocked + "1a" : t.surface).cursor_pointer()
           .on_click((_e, cx) => { cx.stop_propagation(); this.focus = this.focus === name ? null : name; cx.notify(); })
           .tooltip(on ? "Showing only this member's posts · click to show all" : "Click to show only this member's posts")
@@ -256,7 +264,7 @@ export default class AgentFlow extends View {
             .when(Boolean(m.added_by), (el) => el.child(label(`BY @${String(m.added_by).toUpperCase()}`, t.dim)))
             .child(div().flex_1()))
           .when(Boolean(task), (el) => el.child(div().text_size(9.5).font_family(MONO).text_color(t.dim).truncate().tooltip(task).child(task))))
-        .when(s.active, (el) => el.child(activeEdge(laneW, 70, 0)));
+        );
       return this.picking === name ? v_flex().flex_none().w_full().gap(2).child(cardEl).child(picker(name, m)) : cardEl;
     };
 

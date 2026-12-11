@@ -4,6 +4,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, HoverCard } from "gpui-base";
 import { avatar, animated } from "./avatar.js";
+import { heroFor, heroSprite, FRAME_MS } from "./starwars.js";
 import { SCOPE_KEY, SCOPES, normDir, inScope } from "./scope.js";
 import { HIGH, detailOf, detailRows, winOf, kindOfApp, kindInfo, isCodex, fmt, moneyOf, costTip, sessionCost, acctName, acctKey, turnOf, wslPath, turnsLeft, age, normPath, matchSessions } from "./model.js";
 import { spaces, agents, terminals, panes, focused, exec, hc, appHome, home, window, theme, run, shared, setShared, settings, props as blockProps, openOverlay, closeOverlay } from "herdr";
@@ -73,7 +74,8 @@ export default class AgentMetrics extends View {
    
     this.view = "total"; // "total" = whole session (default), "turn" = last turn, "cost" = session cost
     // Avatars step through their poses only while some agent is active (each tick redraws the window).
-    cx.timer.every(200, (cx) => { if (this.anim) { this.tick++; cx.notify(); } });
+    // Only working characters animate (their attack frames); borders and badges stay still.
+    cx.timer.every(FRAME_MS, (cx) => { if (this.anim) { this.tick++; cx.notify(); } });
     cx.timer.every(1000, (cx) => {
       const rt = shared(RETRY_KEY);
       if (typeof rt === "number" && rt > (this.retryAt ?? 0)) { this.retryAt = rt; this.busy = false; this.refresh(cx); }
@@ -129,7 +131,7 @@ export default class AgentMetrics extends View {
         .child(div().flex_1().min_w(0).h(8).border(1).border_color(t.border).bg(t.chrome)
           .when(used != null, (el) => el.child(div().h_full().w_full().flex().child(div().h_full().bg(c).flex_none().w(`${used}%`)))))
         .child(div().flex_none().w(40).text_size(10.5).font_black().text_color(w.off ? t.dim : full || hot ? t.blocked : t.foreground)
-          .when(full, (el) => el.loop("opacity", { from: 0.4, to: 1, period: 900 })).child(w.off ? "OFF" : used == null ? "—" : `${Math.round(used)}%`))
+          .when(full, (el) => el).child(w.off ? "OFF" : used == null ? "—" : `${Math.round(used)}%`))
         .child(div().flex_none().w(44).text_size(9.5).text_color(t.dim).child(w.resets ? `↻${until(w.resets)}` : ""));
     };
     const prov = (p) => v_flex().flex_none().gap(2)
@@ -145,7 +147,7 @@ export default class AgentMetrics extends View {
         .child(div().flex_1())
         .when(Boolean(this.quotaError), (el) => el.child(div().flex_none().max_w(160).truncate().text_size(9).font_family(MONO).text_color(t.blocked).tooltip(this.quotaError).child("READ FAILED")))
         .child(div().id("quota-refresh").flex_none().px(4).cursor_pointer().text_size(10).font_family(MONO).font_black().text_color(t.muted)
-          .when(this.quotaBusy, (el) => el.loop("opacity", { from: 0.3, to: 1, period: 900 }))
+          .when(this.quotaBusy, (el) => el)
           .hover((s) => s.text_color(t.foreground)).tooltip("Read quota now (also every minute)")
           .on_click((_e, cx) => { cx.stop_propagation(); this.refreshQuota(cx); cx.notify(); }).child("↻")))
       .when(!this.quota && !this.quotaError, (el) => el.child(lbl("READING…", t.dim)))
@@ -273,9 +275,9 @@ export default class AgentMetrics extends View {
       // Headline: one line on what the agents are doing; the blocked and waiting chips sit beside it.
       .child(h_flex().px(10).pt(6).items_center().gap(8)
         .child(div().flex_1().min_w(0).truncate().text_size(11).font_family(MONO).font_black().text_color(fg)
-          .when(loading, (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1200 })).child(headline))
-        .when(hot, (el) => el.child(div().px(6).bg(fg).text_size(11).font_family(MONO).font_black().text_color(bg).loop("opacity", { from: 0.25, to: 1, period: 650 }).child(`${needs} NEEDS YOU`)))
-        .when(!hot && waiting > 0, (el) => el.child(div().px(6).border(2).border_color(fg).text_size(11).font_family(MONO).font_black().text_color(fg).loop("opacity", { from: 0.4, to: 1, period: 1500 }).child(`${waiting} WAITING`)))
+          .when(loading, (el) => el).child(headline))
+        .when(hot, (el) => el.child(div().px(6).bg(fg).text_size(11).font_family(MONO).font_black().text_color(bg).child(`${needs} NEEDS YOU`)))
+        .when(!hot && waiting > 0, (el) => el.child(div().px(6).border(2).border_color(fg).text_size(11).font_family(MONO).font_black().text_color(fg).child(`${waiting} WAITING`)))
         // Accounts: shown on hover only, so a screenshot of the panel carries no email.
         // Round icon buttons: info (hover) | play/pause (click), one visual pattern.
         .child(hov("hov-accounts", circle("accounts-info", false).child(svg("mods/agent-metrics/info.svg").size(10)), accounts.length > 1 ? `${accounts.length} ACCOUNTS` : "ACCOUNT",
@@ -423,7 +425,7 @@ export default class AgentMetrics extends View {
     }
     const accounts = [...tally.values()].sort((x, y) => y.n - x.n);
     const mainAcct = accounts[0]?.name;
-    this.anim = rows.some((r) => animated(r.state));
+    this.anim = rows.some((r) => r.state === "working" || r.state === "waiting");
     const totalUsd = rows.reduce((x, r) => x + r.usd, 0), totalEst = rows.some((r) => r.est);
     const totalTok = rows.reduce((x, r) => x + (r.u ? r.u.in + r.u.out + r.u.cache_write : 0), 0);
     // Space-wide cache hit (same formula as a card) and the fullest context among its agents.
@@ -450,8 +452,8 @@ export default class AgentMetrics extends View {
       const c = color[r.state] ?? t.dim, solid = r.state === "blocked" || r.state === "waiting" || r.state === "working";
       const el = div().flex_none().px(6).h(18).flex().items_center().text_size(10.5).font_family(MONO).font_black()
         .border(2).border_color(c).bg(solid ? c : "#00000000").text_color(solid ? (t.accent_foreground ?? t.background) : c).child(label(r));
-      if (r.state === "blocked") return el.loop("opacity", { from: 0.2, to: 1, period: 650 });
-      if (r.state === "waiting") return el.loop("opacity", { from: 0.45, to: 1, period: 1500 });
+      if (r.state === "blocked") return el;
+      if (r.state === "waiting") return el;
       return el;
     };
 
@@ -520,7 +522,7 @@ export default class AgentMetrics extends View {
         .border(2).border_color(working ? "#00000000" : hot ? c : t.border).bg(hot ? c + "26" : t.surface)
         .child(v_flex().flex_none().self_stretch().w(r.a.depth > 0 ? 46 : 60).pl(2).items_center().pb(4).bg(t.chrome).border_r(2).border_color(hot ? c : t.border)
           .child(div().flex_1().flex().items_center().justify_center()
-            .child(avatar(r.a.address, r.a.depth > 0 ? 4 : 5, r.state, this.tick)))
+            .child(heroSprite(heroFor(r.a.address), r.state === "waiting" ? "working" : r.state, r.a.depth > 0 ? 38 : 50, this.tick)))
           // which agent this is: its logo (Claude Code, Codex or Grok Build), just above the terminal code;
           // nothing when neither the session nor the terminal says
           .when(Boolean(kindInfo(r.kind)), (el) => el.child(div().id(`kind-${r.a.address}`).flex_none().mb(2)
@@ -547,7 +549,7 @@ export default class AgentMetrics extends View {
             .child(stamp(r)))
           .child(s ? bar(r) : div().h(5).border(2).border_color(t.border))
           .child(h_flex().gap(8).items_baseline().text_size(11).font_family(MONO).text_color(t.muted)
-            .when(!s, (el) => el.child(div().font_bold().text_color(ink).when(loading, (e) => e.loop("opacity", { from: 0.35, to: 1, period: 1200 })).child(loading ? "READING…" : "NO DATA")))
+            .when(!s, (el) => el.child(div().font_bold().text_color(ink).when(loading, (e) => e).child(loading ? "READING…" : "NO DATA")))
             .when(Boolean(s), (el) => {
               // Narrow panels: context and the right-hand figure always show; the secondary items give way first,
               // elapsed time, then turns left, then cache (estimated mono widths against the room).
@@ -581,7 +583,7 @@ export default class AgentMetrics extends View {
                   .child(`@${(acctName(s?.account) ?? "?").split("@").pop().split(".")[0].toUpperCase()}`))))
             .child(compactBtn(r)).child(clearBtn(r))))
         // Last child: drawn over the avatar column and the content, so all four edges show.
-        .when(working, (el) => el.child(rainbowEdge(this.tick)));
+        .when(working, (el) => el.border_color(t.working));
     };
 
     // Headline, and what each hover card lists (nothing until the first read: no empty cards).
@@ -616,7 +618,7 @@ export default class AgentMetrics extends View {
         .child(this.quotaBlock(t))
         // First read pending: the shape of the cards, pulsing, instead of an empty list.
         .when(loading && rows.length === 0, (el) => el.children([0, 1, 2].map((i) =>
-          div().id(`skel-${i}`).flex_none().h(86).border(2).border_color(t.border).bg(t.surface).loop("opacity", { from: 0.3, to: 0.8, period: 1200 }))))
+          div().id(`skel-${i}`).flex_none().h(86).border(2).border_color(t.border).bg(t.surface))))
         .when(!loading && rows.length === 0, (el) => el.child(div().p(8).text_size(12).text_color(t.dim).child(scope === "project" ? "No agents in this folder" : scope === "all" ? "No agents" : "No agents in this space")))
         .children(rows.map(row)));
   }
