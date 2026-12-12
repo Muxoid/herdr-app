@@ -1,0 +1,12 @@
+{
+  "place": "none",
+  "title": "Git tree",
+  "palette": [
+    {
+      "title": "Git tree",
+      "command": "mod.open",
+      "args": { "name": "git-tree" },
+      "words": "branches commits history log graph head"
+    }
+  ]
+}

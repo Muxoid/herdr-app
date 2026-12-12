@@ -81,7 +81,7 @@ export default class Tabs extends View {
       ? Math.max(10, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
       : 10;
     const panel = find(root, "panel"), body = find(root, "panel-body");
-    const enabled = ["files", "metrics", "flow", "screenshots"];
+    const enabled = ["files", "metrics", "flow", "screenshots", "git"];
     this.syncPanel(space, panel, body, enabled);
     const mine = agents().filter(a => a.space === space?.id);
     const alert = mine.some(a => a.status === "blocked") ? "blocked" : null;
@@ -94,7 +94,7 @@ export default class Tabs extends View {
           if (on) run("layout.hide", { id: "panel" });
           else { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); }
         }).child(svg(icon).size(14)).child(label)
-        .when(id === "metrics" && alert, el => el.child(div().size(7).rounded(4).bg(t[alert]).loop("opacity", { from: 0.15, to: 1, period: 650 })));
+        .when(id === "metrics" && alert, el => el.child(div().size(7).rounded(4).bg(t[alert])));
     };
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
@@ -105,6 +105,7 @@ export default class Tabs extends View {
       .when(enabled.includes("metrics"), el => el.child(panelButton("metrics", "Metrics", "mods/agent-metrics/metrics.svg")))
       .when(enabled.includes("flow"), el => el.child(panelButton("flow", "Swarm", "mods/agent-flow/flow.svg")))
       .when(enabled.includes("screenshots"), el => el.child(panelButton("screenshots", "Shots", "mods/screenshots/camera.svg")))
+      .when(enabled.includes("git"), el => el.child(panelButton("git", "Git", "mods/git-tree/git.svg")))
       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/tabs-metrics/win-min.svg").size(16) : "−", () => run("window.minimize")))
         .child(button("maximize", w.platform === "windows" ? svg(`mods/tabs-metrics/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
         .child(button("close-window", w.platform === "windows" ? svg("mods/tabs-metrics/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close"))));
