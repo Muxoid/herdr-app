@@ -3,11 +3,12 @@
 // Read only: it runs `git status`, `git log` and `git show`, never anything that changes the repo.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, panes, focused, exec, checking, window, theme } from "herdr";
+import { spaces, panes, focused, agents, exec, appHome, checking, window, theme } from "herdr";
 import { LOG_FORMAT, parseLog, parseStatus, mainline, layoutGraph } from "./graph.js";
 
 const MONO = "JetBrains Mono";
 const POLL_MS = 4000;
+const REPOS_MS = 30000;   // how often the menu looks for repositories agents commit to
 const COMMITS = 150;
 const ROW = 42;
 const LANE = 12;
@@ -28,6 +29,14 @@ function where() {
   return { cwd: pane?.cwd ?? f?.cwd ?? space?.folder ?? "", on: space?.machine ?? null };
 }
 
+// The folders open agents on this computer are in.
+function agentFolders() {
+  const ids = new Set(agents().map((a) => a.pane));
+  return [...new Set(panes().filter((p) => ids.has(p.pane) && p.cwd && !p.terminal?.includes("/")).map((p) => p.cwd))];
+}
+
+const base = (path) => path.split("/").filter(Boolean).pop() ?? path;
+
 function age(ms) {
   const m = Math.max(0, Math.floor((Date.now() - ms) / 60000));
   if (m < 1) return "now";
@@ -41,9 +50,58 @@ export default class GitTree extends View {
     this.all = localStorage.getItem("git-tree.all") !== "false";
     this.status = null; this.rows = []; this.error = null; this.sig = null;
     this.open = null; this.files = null; this.busy = false; this.again = false;
+    // The repository picked in the menu, or null to follow the focused pane.
+    this.pick = localStorage.getItem("git-tree.repo") || null;
+    this.repos = []; this.menu = false; this.finding = false;
     if (checking()) return;
+    cx.timer.every(REPOS_MS, (cx) => { if (window()?.visible !== false) this.findRepos(cx); });
+    this.findRepos(cx);
     cx.timer.every(POLL_MS, (cx) => { if (window()?.visible !== false) this.refresh(cx); });
     this.refresh(cx);
+  }
+
+  target() { return this.pick ? { cwd: this.pick, on: null } : where(); }
+
+  findRepos(cx) {
+    if (this.finding) return;
+    this.finding = true;
+    const folders = agentFolders();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("python3", [`${appHome()}/mods/git-tree/repos.py`, ...folders], { timeout: 20000 });
+        if (r.code !== 0) throw new Error(r.stderr.trim());
+        const next = JSON.parse(r.stdout);
+        if (JSON.stringify(next) !== JSON.stringify(this.repos)) { this.repos = next; cx.notify(); }
+      } catch (e) { console.warn(`git-tree: could not list repositories: ${e?.message ?? e}`); }
+      this.finding = false;
+    });
+  }
+
+  choose(path, cx) {
+    this.pick = path; this.menu = false; this.open = null;
+    if (path) localStorage.setItem("git-tree.repo", path); else localStorage.removeItem("git-tree.repo");
+    this.refresh(cx);
+    cx.notify();
+  }
+
+  // The menu under the title: follow the focused pane, or stay on one repository.
+  repoMenu(t) {
+    const item = (id, on, title, detail, note, pick) => h_flex().id(`repo-${id}`).flex_none().px(12).py(6).gap(8).items_center().cursor_pointer()
+      .when(on, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.choose(pick, cx))
+      .child(div().size(6).rounded(3).flex_none().bg(on ? t.accent : "#00000000"))
+      .child(v_flex().flex_1().min_w(0).gap(1)
+        .child(div().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(title))
+        .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(detail)))
+      .when(Boolean(note), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.working).child(note)));
+    const names = this.repos.map((r) => base(r.path));
+    // Two repositories with one name show their folder too.
+    const name = (r) => names.filter((n) => n === base(r.path)).length > 1 ? r.path.split("/").slice(-2).join("/") : base(r.path);
+    return v_flex().id("repo-menu").flex_none().h(Math.min(300, 10 + 49 * (this.repos.length + 1))).py(4).overflow_y_scrollbar().bg(t.popover).border_b(1).border_color(t.border)
+      .child(item("auto", !this.pick, "Follow the focused pane", "Changes as you move between panes", null, null))
+      .children(this.repos.map((r) => item(r.path, this.pick === r.path, name(r),
+        `${r.branch} · ${r.agent ? `agent committed ${age(r.agent) === "now" ? "just now" : `${age(r.agent)} ago`}` : "agent open here"}`,
+        r.dirty ? `${r.dirty} uncommitted` : null, r.path)))
+      .when(this.repos.length === 0, (el) => el.child(div().px(12).py(6).text_size(11).text_color(t.dim).child("No other repositories found yet")));
   }
 
   async git(at, args) {
@@ -55,13 +113,14 @@ export default class GitTree extends View {
   refresh(cx) {
     if (this.busy) { this.again = true; return; }
     this.busy = true;
-    const at = where(), all = this.all;
+    const at = this.target(), all = this.all;
     cx.spawn(async (cx) => {
-      let status = null, log = "", error = null;
+      let status = null, log = "", error = null, top = null;
       try {
         if (!at.cwd) throw new Error("No folder is open here.");
         const raw = await this.git(at, ["status", "--porcelain=v2", "--branch"]);
         status = parseStatus(raw);
+        top = (await this.git(at, ["rev-parse", "--show-toplevel"])).trim();
         // A repository with no commits yet has nothing to log.
         if (status.head && status.head !== "(initial)") {
           log = await this.git(at, ["log", "--topo-order", "--decorate=full", `--max-count=${COMMITS}`, `--format=${LOG_FORMAT}`,
@@ -72,9 +131,9 @@ export default class GitTree extends View {
         if (/not a git repository/i.test(error)) error = "This folder isn't a git repository.";
       }
       this.busy = false;
-      const sig = JSON.stringify([at, all, status, log, error]);
+      const sig = JSON.stringify([at, all, status, log, error, top]);
       if (sig !== this.sig) {
-        this.sig = sig; this.status = status; this.error = error; this.at = at;
+        this.sig = sig; this.status = status; this.error = error; this.at = at; this.top = top;
         const commits = parseLog(log);
         this.rows = layoutGraph(commits, mainline(commits));
         cx.notify();
@@ -174,7 +233,7 @@ export default class GitTree extends View {
   render(cx) {
     const t = theme();
     // Another pane or space may be another repository: read it now, not at the next poll.
-    const at = where(), key = `${at.on ?? ""}:${at.cwd}`;
+    const at = this.target(), key = `${at.on ?? ""}:${at.cwd}`;
     if (this.key !== undefined && this.key !== key && !checking()) { this.open = null; this.refresh(cx); }
     this.key = key;
     const filter = (label, all) => div().id(`f-${label}`).px(7).h(22).rounded(5).border(1).flex().items_center().text_size(11).cursor_pointer()
@@ -183,8 +242,14 @@ export default class GitTree extends View {
     const width = Math.min(MAX_LANES, Math.max(1, ...this.rows.map((r) => r.width)));
     return v_flex().size_full().min_h(0).bg(t.background).rounded(10).border(1).border_color(t.border).overflow_hidden()
       .child(h_flex().flex_none().h(40).px(12).gap(6).items_center().border_b(1).border_color(t.border)
-        .child(div().flex_1().text_size(13).font_semibold().text_color(t.foreground).child("Git tree"))
+        .child(h_flex().flex_1().min_w(0)
+          .child(h_flex().id("repo-picker").min_w(0).h(26).px(7).gap(5).items_center().rounded(6).border(1).border_color(this.menu ? t.accent : t.border)
+            .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(this.pick ?? `${at.cwd} (follows the focused pane)`)
+            .on_click((_e, cx) => { this.menu = !this.menu; if (this.menu) this.findRepos(cx); cx.notify(); })
+            .child(div().min_w(0).truncate().text_size(13).font_semibold().text_color(t.foreground).child(base(this.top ?? at.cwd) || "Git tree"))
+            .child(svg("mods/workspace-chrome/chevron-down.svg").size(12).flex_none().text_color(t.dim))))
         .child(filter("All branches", true)).child(filter("This branch", false)))
+      .when(this.menu, (el) => el.child(this.repoMenu(t)))
       .when(Boolean(this.error), (el) => el.child(div().p(14).text_size(12).text_color(t.muted).child(this.error)))
       .when(!this.error && !this.status, (el) => el.child(div().p(14).text_size(12).text_color(t.dim).child("Reading…")))
       .when(!this.error && Boolean(this.status), (el) => el.child(this.header(t))
