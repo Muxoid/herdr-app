@@ -41,30 +41,49 @@ export function parseStatus(text) {
   return out;
 }
 
+// The commits of the main line (master, else main): its newest commit and each first parent.
+// Of the local branch and origin's copy, the one further ahead counts; if they went separate
+// ways, the local one. Null when neither is among the commits.
+export function mainline(commits) {
+  const byHash = new Map(commits.map((c) => [c.hash, c]));
+  const chain = (kind, name) => {
+    const tip = commits.find((c) => c.refs.some((r) => r.kind === kind && r.name === name));
+    if (!tip) return null;
+    const out = new Set();
+    for (let h = tip.hash; h; h = byHash.get(h)?.parents[0]) out.add(h);
+    return { tip: tip.hash, out };
+  };
+  for (const name of ["master", "main"]) {
+    const local = chain("local", name), remote = chain("remote", `origin/${name}`);
+    if (local && remote) return remote.out.has(local.tip) ? remote.out : local.out;
+    if (local || remote) return (local ?? remote).out;
+  }
+  return null;
+}
+
 // A column per open line of history. A line keeps its column until its commit is reached, so
 // everything is drawn with vertical strokes plus one sideways stroke at the commit's height.
+// `main` (from mainline) keeps column 0 for itself: every other line starts at column 1.
 // Each row: lane (the commit's column), up / down (columns with a stroke above / below the
 // middle), from / to (the furthest columns the sideways stroke joins), width (columns in use).
-export function layoutGraph(commits) {
+export function layoutGraph(commits, main = null) {
   const lanes = [];
-  const free = () => { const i = lanes.indexOf(null); return i < 0 ? lanes.length : i; };
+  const free = () => { let i = main ? 1 : 0; while (lanes[i]) i++; return i; };
+  const used = () => { const out = []; for (let i = 0; i < lanes.length; i++) if (lanes[i]) out.push(i); return out; };
   return commits.map((c) => {
-    const up = lanes.flatMap((h, i) => (h ? [i] : []));
-    const mine = lanes.flatMap((h, i) => (h === c.hash ? [i] : []));
-    const lane = mine[0] ?? free();
+    const up = used();
+    const mine = up.filter((i) => lanes[i] === c.hash);
+    const lane = main?.has(c.hash) ? 0 : mine[0] ?? free();
     for (const i of mine) lanes[i] = null;
-    lanes[lane] = null;
     const joined = [lane, ...mine];
     c.parents.forEach((p, n) => {
       const open = lanes.indexOf(p);
-      if (n === 0) {
-        // The first parent carries on in this column; lines that meet there join at that commit.
-        lanes[lane] = p;
-      } else if (open >= 0) joined.push(open);
+      // The first parent carries on in this column; lines that meet there join at that commit.
+      if (n === 0) lanes[lane] = p;
+      else if (open >= 0) joined.push(open);
       else { const i = free(); lanes[i] = p; joined.push(i); }
     });
-    while (lanes.length && lanes[lanes.length - 1] === null) lanes.pop();
-    const down = lanes.flatMap((h, i) => (h ? [i] : []));
+    const down = used();
     return { ...c, lane, up, down, from: Math.min(...joined), to: Math.max(...joined), width: Math.max(lane, ...up, ...down) + 1 };
   });
 }

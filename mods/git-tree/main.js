@@ -4,7 +4,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, panes, focused, exec, checking, window, theme } from "herdr";
-import { LOG_FORMAT, parseLog, parseStatus, layoutGraph } from "./graph.js";
+import { LOG_FORMAT, parseLog, parseStatus, mainline, layoutGraph } from "./graph.js";
 
 const MONO = "JetBrains Mono";
 const POLL_MS = 4000;
@@ -13,8 +13,13 @@ const ROW = 42;
 const LANE = 12;
 const MAX_LANES = 8;   // further columns are cut off, so the text keeps its room
 const DOT = 8;
-const LANE_COLORS = ["#5b9cf0", "#4cb782", "#e0b04a", "#b48af0", "#3fb6c4", "#e57fae", "#9bb35a", "#d98a5a"];
-const laneColor = (i) => LANE_COLORS[i % LANE_COLORS.length];
+// Column 0 is master's and has a color of its own; the branches share the rest.
+const MAIN_COLOR = "#5b9cf0";
+const LANE_COLORS = ["#4cb782", "#e0b04a", "#b48af0", "#3fb6c4", "#e57fae", "#9bb35a", "#d98a5a"];
+const laneColor = (i) => (i === 0 ? MAIN_COLOR : LANE_COLORS[(i - 1) % LANE_COLORS.length]);
+const BLINK_MS = 1000;
+// Master wherever it exists. The brackets make each an exact name: git adds "/*" to a plain one.
+const MAIN_REFS = ["--branches=[m]aster", "--branches=[m]ain", "--remotes=[o]rigin/master", "--remotes=[o]rigin/main"];
 
 function where() {
   const space = spaces().find((s) => s.active);
@@ -60,7 +65,7 @@ export default class GitTree extends View {
         // A repository with no commits yet has nothing to log.
         if (status.head && status.head !== "(initial)") {
           log = await this.git(at, ["log", "--topo-order", "--decorate=full", `--max-count=${COMMITS}`, `--format=${LOG_FORMAT}`,
-            ...(all ? ["--branches", "--remotes", "--tags"] : []), "HEAD"]);
+            ...(all ? ["--branches", "--remotes", "--tags"] : MAIN_REFS), "HEAD"]);
         }
       } catch (e) {
         error = String(e?.message ?? e);
@@ -70,7 +75,8 @@ export default class GitTree extends View {
       const sig = JSON.stringify([at, all, status, log, error]);
       if (sig !== this.sig) {
         this.sig = sig; this.status = status; this.error = error; this.at = at;
-        this.rows = layoutGraph(parseLog(log));
+        const commits = parseLog(log);
+        this.rows = layoutGraph(commits, mainline(commits));
         cx.notify();
       }
       if (this.again) { this.again = false; this.refresh(cx); }
@@ -125,7 +131,8 @@ export default class GitTree extends View {
       el.child(div().absolute().left(x(row.from)).top(mid - 1).w((row.to - row.from) * LANE).h(2).bg(laneColor(far)));
     }
     const size = isHead ? DOT + 4 : DOT;
-    return el.child(div().absolute().left(x(row.lane) - size / 2).top(mid - size / 2).size(size).rounded(size / 2)
+    // Where you are: the only thing in the tree that blinks.
+    return el.child(div().when(isHead, (d) => d.loop("opacity", { from: 0.1, to: 1, period: BLINK_MS })).absolute().left(x(row.lane) - size / 2).top(mid - size / 2).size(size).rounded(size / 2)
       .bg(isHead ? t.foreground : laneColor(row.lane)).border(2).border_color(isHead ? t.accent : laneColor(row.lane)));
   }
 
