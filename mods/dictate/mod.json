@@ -1,0 +1,1 @@
+{ "place": "none", "palette": [{ "title": "Dictate (start / stop)", "command": "dictate.toggle", "words": "speech voice microphone whisper" }] }

@@ -58,7 +58,8 @@
     "ctrl-shift-z": "pane.zoom",
     "ctrl-shift-l": "layout.switch",
     "f2": "tab.rename",
-    "shift-f2": "space.rename"
+    "shift-f2": "space.rename",
+    "ctrl-shift-space": "dictate.toggle"
   },
   "terminal": {
     "ctrl-backspace": "send:\u0017",

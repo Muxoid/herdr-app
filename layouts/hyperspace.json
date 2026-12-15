@@ -117,7 +117,17 @@
                   "gap": 8,
                   "lone": true
                 }
-              }
+              },
+              "floating": [
+                {
+                  "id": "dictate",
+                  "content": {
+                    "mod": "dictate"
+                  },
+                  "edge": "bottom",
+                  "align": "end"
+                }
+              ]
             },
             {
               "id": "panel",
@@ -192,6 +202,10 @@
     }
   ],
   "background": "canvas",
+  "theme": {
+    "light": "tatooine",
+    "dark": "deathstar"
+  },
   "terminal_padding": [
     14,
     12
@@ -205,9 +219,5 @@
     12,
     16
   ],
-  "toast": "squadron-toast",
-  "theme": {
-    "light": "tatooine",
-    "dark": "deathstar"
-  }
+  "toast": "squadron-toast"
 }
