@@ -1,15 +1,15 @@
 // Git tree panel: where the focused pane's repository is (branch, ahead/behind, uncommitted
 // files) above its commits, drawn as a tree with every branch and tag named on its commit.
-// Read only: it runs `git status`, `git log` and `git show`, never anything that changes the repo.
-import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+// Read only: it runs `git status`, `git log`, `git rev-list`, `git for-each-ref` and `git show`, never anything that changes the repo.
+import { View, div, svg, list } from "gpui-kit";
+import { v_flex, h_flex, Scrollbar } from "gpui-base";
 import { spaces, panes, focused, agents, exec, appHome, checking, window, theme } from "herdr";
 import { LOG_FORMAT, parseLog, parseStatus, mainline, layoutGraph } from "./graph.js";
 
 const MONO = "JetBrains Mono";
 const POLL_MS = 4000;
 const REPOS_MS = 30000;   // how often the menu looks for repositories agents commit to
-const COMMITS = 150;
+const COMMITS = 20000;   // the whole history of most repositories; exec stops at 8 MiB of output
 const ROW = 42;
 const LANE = 12;
 const MAX_LANES = 8;   // further columns are cut off, so the text keeps its room
@@ -110,6 +110,22 @@ export default class GitTree extends View {
     return r.stdout;
   }
 
+  // Where to read from besides HEAD, so standing on an older commit still shows the newer ones.
+  async tips(at, all, status) {
+    const lines = async (args) => (await this.git(at, args)).split("\n").filter(Boolean);
+    const out = all ? ["--branches", "--remotes", "--tags"] : [...MAIN_REFS];
+    if (!all && status.upstream && status.ahead + status.behind > 0) out.push(status.upstream);
+    // On no branch: the branches that go on from this commit.
+    if (!all && !status.branch) out.push(...await lines(["for-each-ref", "--contains", status.head, "--format=%(refname)", "refs/heads", "refs/remotes"]));
+    // Newer commits no branch has any more (after a reset, say), which git still remembers.
+    const lost = await lines(["rev-list", "--reflog", "--not", "--branches", "--remotes", "--tags", "HEAD"]);
+    if (lost.length) {
+      const newer = new Set(await lines(["rev-list", "--ancestry-path", "--reflog", "^HEAD"]));
+      out.push(...lost.filter((h) => newer.has(h)).slice(0, 200));
+    }
+    return out;
+  }
+
   refresh(cx) {
     if (this.busy) { this.again = true; return; }
     this.busy = true;
@@ -124,7 +140,7 @@ export default class GitTree extends View {
         // A repository with no commits yet has nothing to log.
         if (status.head && status.head !== "(initial)") {
           log = await this.git(at, ["log", "--topo-order", "--decorate=full", `--max-count=${COMMITS}`, `--format=${LOG_FORMAT}`,
-            ...(all ? ["--branches", "--remotes", "--tags"] : MAIN_REFS), "HEAD"]);
+            ...await this.tips(at, all, status), "HEAD", "--"]);
         }
       } catch (e) {
         error = String(e?.message ?? e);
@@ -203,12 +219,12 @@ export default class GitTree extends View {
       .tooltip(`${ref.kind === "remote" ? "On the server: " : ref.kind === "tag" ? "Tag: " : "Branch: "}${ref.name}`).child(div().min_w(0).truncate().child(ref.name));
   }
 
+  // Built inside the lazy list, where no handlers are allowed: the list itself takes the clicks.
   row(t, r, width) {
     const isHead = r.hash === this.status.head;
     const open = this.open === r.hash;
     const main = h_flex().id(`c-${r.hash}`).h(ROW).w_full().pl(8).pr(10).gap(6).items_center().cursor_pointer()
       .when(isHead, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => this.toggle(r.hash, cx))
       .child(this.lanes(r, width, isHead, t))
       .child(v_flex().flex_1().min_w(0).gap(2)
         .child(div().min_w(0).truncate().text_size(12).text_color(isHead ? t.foreground : t.muted).when(isHead, (el) => el.font_semibold()).child(r.subject || "(no message)"))
@@ -239,7 +255,7 @@ export default class GitTree extends View {
     const filter = (label, all) => div().id(`f-${label}`).px(7).h(22).rounded(5).border(1).flex().items_center().text_size(11).cursor_pointer()
       .border_color(this.all === all ? t.accent : t.border).text_color(this.all === all ? t.foreground : t.muted).hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => { this.all = all; localStorage.setItem("git-tree.all", String(all)); this.refresh(cx); cx.notify(); }).child(label);
-    const width = Math.min(MAX_LANES, Math.max(1, ...this.rows.map((r) => r.width)));
+    const width = Math.min(MAX_LANES, this.rows.reduce((w, r) => Math.max(w, r.width), 1));
     return v_flex().size_full().min_h(0).bg(t.background).rounded(10).border(1).border_color(t.border).overflow_hidden()
       .child(h_flex().flex_none().h(40).px(12).gap(6).items_center().border_b(1).border_color(t.border)
         .child(h_flex().flex_1().min_w(0)
@@ -253,8 +269,13 @@ export default class GitTree extends View {
       .when(Boolean(this.error), (el) => el.child(div().p(14).text_size(12).text_color(t.muted).child(this.error)))
       .when(!this.error && !this.status, (el) => el.child(div().p(14).text_size(12).text_color(t.dim).child("Reading…")))
       .when(!this.error && Boolean(this.status), (el) => el.child(this.header(t))
-        .child(v_flex().id("git-rows").flex_1().min_h(0).overflow_y_scrollbar().children(this.rows.map((r) => this.row(t, r, width)))
+        // Only the rows on screen are built, so the whole history can be listed.
+        .child(v_flex().relative().flex_1().min_h(0)
           .when(this.rows.length === 0, (el) => el.child(div().p(14).text_size(12).text_color(t.dim).child("No commits yet")))
-          .when(this.rows.length >= COMMITS, (el) => el.child(div().p(10).text_size(11).text_color(t.dim).child(`Showing the newest ${COMMITS} commits`)))));
+          .when(this.rows.length > 0, (el) => el
+            .child(list("git-rows", this.rows.length, (i) => this.rows[i].hash, (i) => this.row(t, this.rows[i], width))
+              .absolute().inset_0().on_item_click((hash, cx) => this.toggle(hash, cx)))
+            .child(Scrollbar.vertical("git-rows").absolute().inset_0())))
+        .when(this.rows.length >= COMMITS, (el) => el.child(div().flex_none().p(10).text_size(11).text_color(t.dim).child(`Showing the newest ${COMMITS} commits`))));
   }
 }
