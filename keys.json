@@ -59,7 +59,8 @@
     "ctrl-shift-l": "layout.switch",
     "f2": "tab.rename",
     "shift-f2": "space.rename",
-    "ctrl-shift-space": "dictate.toggle"
+    "ctrl-shift-space": "dictate.toggle",
+    "cmd-c": "dictate.toggle"
   },
   "terminal": {
     "ctrl-backspace": "send:\u0017",
