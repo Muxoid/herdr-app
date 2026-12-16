@@ -114,11 +114,7 @@ export default class AgentMetrics extends View {
   quotaBlock(t) {
     const MONO = "JetBrains Mono";
     const now = Date.now();
-    const provs = (this.quota?.providers ?? []).slice();
-    const codex = (this.data?.sessions ?? []).filter((s) => s.agent === "codex" && s.plan?.used != null).sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0))[0];
-    if (codex) provs.push({ id: "codex", name: "CODEX", as_of: codex.mtime ?? null, error: null, windows: [{ group: String(codex.plan.type ?? "").toUpperCase(),
-      name: codex.plan.window_min ? (codex.plan.window_min >= 1440 ? `${Math.round(codex.plan.window_min / 1440)}D` : `${Math.round(codex.plan.window_min / 60)}H`) : "PLAN",
-      used: codex.plan.used, resets: codex.plan.resets ? (codex.plan.resets > 1e12 ? codex.plan.resets : codex.plan.resets * 1000) : null, off: false }] });
+    const provs = this.quota?.providers ?? []; // Codex included: quota.py reads it, and quota.db keeps its last reading
     const until = (ms) => { if (!ms) return ""; const m = Math.max(0, Math.round((ms - now) / 60000)); return m < 60 ? `${m}m` : m < 2880 ? `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}` : `${Math.round(m / 1440)}d`; };
     const lbl = (s, c) => div().flex_none().text_size(9).font_family(MONO).font_bold().text_color(c).child(s);
     const win = (p, w, i) => {

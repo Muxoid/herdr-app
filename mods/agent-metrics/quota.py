@@ -6,13 +6,19 @@
 
   claude       the last rate_limits Claude Code gave its status line (claude_statusline.py saves them)
   antigravity  `agy usage --json` (per model group: weekly and 5-hour limits, as % remaining)
-Read-only, no credentials. Codex's plan comes with its sessions (collect.py), not from here.
+  codex        the last rate limits Codex wrote into a rollout (5-hour and weekly windows)
+Read-only, no credentials. Every reading is saved to data/agent-metrics/quota.db (SQLite): the latest per
+window, plus a history. A source with nothing to report now (Codex maxed out, no recent session) shows its
+last saved reading instead, with its age, so the weekly allotment is never lost.
 """
-import json, os, shutil, subprocess, sys, time
+import glob, json, os, shutil, sqlite3, subprocess, sys, time
 from datetime import datetime
 
 HERDR = os.environ.get("HERDR_APP_HOME") or os.path.join(os.path.expanduser("~"), ".config", "herdr-app")
 CLAUDE_FILE = os.path.join(HERDR, "data", "agent-metrics", "claude-quota.json")
+DB_FILE = os.path.join(HERDR, "data", "agent-metrics", "quota.db")
+CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+CODEX_DAYS = 8  # rollouts changed in this many days are searched for the last reading
 NAMES = {"five_hour": "5H", "seven_day": "7D", "seven_day_opus": "7D OPUS", "seven_day_sonnet": "7D SONNET"}
 
 
@@ -89,15 +95,132 @@ def antigravity():
     return p
 
 
+def win_name(minutes, fallback):
+    if not minutes:
+        return fallback
+    return f"{round(minutes / 1440)}D" if minutes >= 1440 else f"{round(minutes / 60)}H"
+
+
+def codex():
+    """The newest token_count in Codex's rollouts that carries a real limit. A maxed-out account writes
+    rate_limits with primary and secondary null, so those records are skipped."""
+    p = {"id": "codex", "name": "CODEX", "as_of": None, "error": None, "windows": []}
+    root = os.path.join(CODEX_HOME, "sessions")
+    if not os.path.isdir(root):
+        return None
+    cutoff = time.time() - CODEX_DAYS * 86400
+    files = []
+    for f in glob.glob(os.path.join(root, "*", "*", "*", "rollout-*.jsonl")):
+        try:
+            m = os.path.getmtime(f)
+        except OSError:
+            continue
+        if m >= cutoff:
+            files.append((m, f))
+    best = None
+    for m, f in sorted(files, reverse=True):
+        if best and best[0] >= m * 1000:
+            break  # older files can't hold a newer record
+        try:
+            with open(f, "rb") as fh:
+                lines = fh.read().split(b"\n")
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if b'"rate_limits"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            rl = (d.get("payload") or {}).get("rate_limits") or {}
+            if not (rl.get("primary") or rl.get("secondary")):
+                continue
+            at = to_ms(d.get("timestamp")) or int(m * 1000)
+            if not best or at > best[0]:
+                best = (at, rl)
+            break
+    if not best:
+        p["error"] = "no reading yet: shows after a Codex reply"
+        return p
+    p["as_of"], rl = best
+    plan = str(rl.get("plan_type") or "").upper()
+    for key, fallback in (("primary", "5H"), ("secondary", "7D")):
+        w = rl.get(key)
+        if not isinstance(w, dict):
+            continue
+        used = w.get("used_percent")
+        p["windows"].append({"group": plan, "name": win_name(w.get("window_minutes"), fallback),
+                             "used": float(used) if isinstance(used, (int, float)) else None,
+                             "resets": to_ms(w.get("resets_at")), "off": False})
+    return p
+
+
+def db_open():
+    os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
+    db = sqlite3.connect(DB_FILE, timeout=10)
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS latest (provider TEXT, name TEXT, grp TEXT, win TEXT, used REAL, resets INTEGER,
+            off INTEGER, as_of INTEGER, PRIMARY KEY (provider, grp, win));
+        CREATE TABLE IF NOT EXISTS history (provider TEXT, grp TEXT, win TEXT, used REAL, resets INTEGER,
+            as_of INTEGER, PRIMARY KEY (provider, grp, win, as_of));
+    """)
+    return db
+
+
+def db_save(db, p):
+    """A fresh reading replaces the provider's saved windows and adds to the history."""
+    if not p.get("windows") or not p.get("as_of"):
+        return
+    db.execute("DELETE FROM latest WHERE provider = ?", (p["id"],))
+    for w in p["windows"]:
+        db.execute("INSERT OR REPLACE INTO latest VALUES (?,?,?,?,?,?,?,?)",
+                   (p["id"], p["name"], w["group"], w["name"], w["used"], w["resets"], int(w["off"]), p["as_of"]))
+        db.execute("INSERT OR IGNORE INTO history VALUES (?,?,?,?,?,?)",
+                   (p["id"], w["group"], w["name"], w["used"], w["resets"], p["as_of"]))
+
+
+def db_saved(db, pid):
+    """The provider's last saved reading; a window whose reset has passed since starts again at 0."""
+    rows = db.execute("SELECT name, grp, win, used, resets, off, as_of FROM latest WHERE provider = ? ORDER BY rowid", (pid,)).fetchall()
+    if not rows:
+        return None
+    now = int(time.time() * 1000)
+    wins = [{"group": g, "name": w, "used": 0.0 if r and r < now else u, "resets": None if r and r < now else r, "off": bool(o)}
+            for _n, g, w, u, r, o, _a in rows]
+    return {"id": pid, "name": rows[0][0], "as_of": max(r[6] for r in rows), "error": None, "windows": wins, "saved": True}
+
+
 def main():
     out = []
-    for f in (claude, antigravity):
+    for f in (claude, antigravity, codex):
         try:
             p = f()
         except Exception as e:  # one source failing must not hide the other
             p = {"id": f.__name__, "name": f.__name__.upper(), "as_of": None, "error": str(e), "windows": []}
         if p:
             out.append(p)
+    try:
+        db = db_open()
+        with db:
+            seen = set()
+            for i, p in enumerate(out):
+                seen.add(p["id"])
+                if p["windows"]:
+                    db_save(db, p)
+                else:
+                    saved = db_saved(db, p["id"])
+                    if saved:
+                        out[i] = saved
+            # a source gone entirely (agy uninstalled, no Codex folder) still shows what it last said
+            for (pid,) in db.execute("SELECT DISTINCT provider FROM latest").fetchall():
+                if pid not in seen:
+                    saved = db_saved(db, pid)
+                    if saved:
+                        out.append(saved)
+        db.close()
+    except sqlite3.Error as e:
+        print(f"quota.db: {e}", file=sys.stderr)
     print(json.dumps({"at": int(time.time() * 1000), "providers": out}))
 
 
