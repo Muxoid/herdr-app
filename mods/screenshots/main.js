@@ -1,7 +1,8 @@
 // Screenshots panel: shows the latest screenshots taken across /tmp, system
 // screenshot folders (~/Pictures/Screenshots, ~/Desktop), the active space's
-// project folder, and an optional custom folder. Supports live refresh, drag
-// into terminals, copy path, open in system viewer, and a full-size lightbox.
+// project folder, and an optional custom folder, on this computer and on every connected machine
+// (remote.py copies those here). Supports live refresh, drag into terminals, copy path, open in system
+// viewer, and a full-size lightbox.
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import {
@@ -11,6 +12,9 @@ import {
 
 const MONO = "JetBrains Mono";
 const POLL_MS = 3000;
+const REMOTE_MS = 6000;   // other machines: each look is a round trip there
+// One screenshot across machines: the same path can exist on two of them.
+const keyOf = (item) => (item?.machine ? `${item.machine}:${item.path}` : item?.path) ?? null;
 const FILTERS = [
   ["all", "All"],
   ["tmp", "/tmp"],
@@ -34,12 +38,12 @@ function fmtSize(bytes) {
   return `${bytes} B`;
 }
 
+// The active space's folder, and the machine it is on (null: this one).
 function projectFolder() {
   const space = spaces().find((s) => s.active);
   const f = focused();
   const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
-  if (space?.machine) return "";
-  return pane?.cwd ?? f?.cwd ?? space?.folder ?? "";
+  return { machine: space?.machine ?? null, folder: pane?.cwd ?? f?.cwd ?? space?.folder ?? "" };
 }
 
 function copyToClipboard(text) {
@@ -66,7 +70,11 @@ export default class Screenshots extends View {
       return;
     }
     this.items = [];
-    this.selected = null;
+    this.local = [];       // this computer's screenshots (scan.py)
+    this.remote = [];      // every connected machine's (remote.py)
+    this.remoteBusy = false;
+    this.remoteError = null;
+    this.selected = null;  // keyOf() the selected screenshot
     this.filter = localStorage.getItem("screenshots.filter") ?? "all";
     this.customDir = localStorage.getItem("screenshots.customDir") ?? "";
     this.width = 368;
@@ -87,6 +95,11 @@ export default class Screenshots extends View {
     cx.timer.every(POLL_MS, (cx) => {
       if (window()?.visible === false) return;
       this.refresh(cx);
+    });
+    this.refreshRemote(cx);
+    cx.timer.every(REMOTE_MS, (cx) => {
+      if (window()?.visible === false) return;
+      this.refreshRemote(cx);
     });
   }
 
@@ -128,16 +141,11 @@ export default class Screenshots extends View {
     const custom = this.customDir ?? "";
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("python3", [script, homeDir, proj, custom], { timeout: 10000 });
+        const r = await exec("python3", [script, homeDir, proj.machine ? "" : proj.folder, custom], { timeout: 10000 });
         if (r.code !== 0) throw new Error(r.stderr || "scan failed");
         const parsed = JSON.parse(r.stdout || "{}");
-        const next = Array.isArray(parsed.items) ? parsed.items : [];
-        const prevTop = this.items[0]?.path ?? null;
-        this.items = next;
-        // Follow the newest screenshot automatically if nothing was pinned or a brand-new shot arrived.
-        if (!this.selected || !next.some((x) => x.path === this.selected) || (next[0]?.path && next[0].path !== prevTop && this.selected === prevTop)) {
-          this.selected = next[0]?.path ?? null;
-        }
+        this.local = Array.isArray(parsed.items) ? parsed.items : [];
+        this.combine();
         this.error = null;
       } catch (e) {
         this.error = String(e?.message ?? e);
@@ -146,6 +154,40 @@ export default class Screenshots extends View {
         cx.notify();
       }
     });
+  }
+
+  // Screenshots on the other machines, copied here by remote.py (the first look copies each one over).
+  refreshRemote(cx) {
+    if (this.remoteBusy) return;
+    this.remoteBusy = true;
+    const homeDir = appHome();
+    const proj = projectFolder();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("python3", [`${homeDir}/mods/screenshots/remote.py`, homeDir, ...(proj.machine ? [proj.machine, proj.folder] : [])], { timeout: 120000 });
+        if (r.code !== 0) throw new Error((r.stderr || "remote scan failed").trim().split("\n").pop());
+        const parsed = JSON.parse(r.stdout || "{}");
+        this.remote = Array.isArray(parsed.items) ? parsed.items : [];
+        this.remoteError = parsed.errors?.length ? parsed.errors.join(" · ") : null;
+        this.combine();
+      } catch (e) {
+        this.remoteError = String(e?.message ?? e);
+      } finally {
+        this.remoteBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // Every machine's screenshots, newest first.
+  combine() {
+    const next = [...this.local, ...this.remote].sort((a, b) => b.mtime - a.mtime);
+    const prevTop = keyOf(this.items[0]);
+    this.items = next;
+    // Follow the newest screenshot automatically if nothing was pinned or a brand-new shot arrived.
+    if (!this.selected || !next.some((x) => keyOf(x) === this.selected) || (next[0] && keyOf(next[0]) !== prevTop && this.selected === prevTop)) {
+      this.selected = keyOf(next[0]);
+    }
   }
 
   pickCustom(cx) {
@@ -167,8 +209,8 @@ export default class Screenshots extends View {
     });
   }
 
-  openViewer(list, path) {
-    const idx = Math.max(0, list.findIndex((x) => x.path === path));
+  openViewer(list, key) {
+    const idx = Math.max(0, list.findIndex((x) => keyOf(x) === key));
     openOverlay({
       mod: "screenshots",
       kind: "dialog",
@@ -234,13 +276,13 @@ export default class Screenshots extends View {
           this.copied = true; cx.notify();
           cx.spawn(async (cx) => { try { await copyToClipboard(item.path); } catch {} await cx.sleep(1400); this.copied = false; cx.notify(); });
         }))
-        .child(btn("v-open", "Open", () => { openExternal(item.path).catch(() => {}); }))
+        .child(btn("v-open", "Open", () => { openExternal(item.local ?? item.path).catch(() => {}); }))
         .child(btn("v-close", "Close", close)))
       .child(div().id("v-stage").flex_1().min_h(0).w_full().rounded(8).bg(t.background).border_1().border_color(t.border)
         .flex().items_center().justify_center().overflow_hidden()
-        .drag_paths([item.path])
+        .drag_paths([item.path], ...(item.machine ? [{ on: item.machine }] : []))
         .child(image(item.asset).w(Math.round(drawW)).h(Math.round(drawH))))
-      .child(div().flex_none().truncate().text_size(11).font_family(MONO).text_color(t.dim).child(item.path));
+      .child(div().flex_none().truncate().text_size(11).font_family(MONO).text_color(t.dim).child(item.machine ? `${item.machine}:${item.path}` : item.path));
   }
 
   render() {
@@ -249,7 +291,7 @@ export default class Screenshots extends View {
     const zoom = settings()?.zoom || 1;
     const panelW = Math.max(240, this.width / zoom);
     const list = this.filter === "all" ? this.items : this.items.filter((x) => x.source === this.filter);
-    const current = list.find((x) => x.path === this.selected) ?? list[0] ?? null;
+    const current = list.find((x) => keyOf(x) === this.selected) ?? list[0] ?? null;
 
     const previewW = Math.max(180, panelW - 24);
     const ratio = (current && current.width > 0 && current.height > 0) ? (current.width / current.height) : (16 / 9);
@@ -283,7 +325,7 @@ export default class Screenshots extends View {
       .child(label);
 
     const row = (item, i) => {
-      const on = current && current.path === item.path;
+      const on = current && keyOf(current) === keyOf(item);
       const r = (item.width > 0 && item.height > 0) ? (item.width / item.height) : (16 / 9);
       const th = 40;
       const tw = Math.min(76, Math.max(36, Math.round(th * r)));
@@ -292,11 +334,11 @@ export default class Screenshots extends View {
         .border_1().border_color(on ? t.accent : t.border)
         .bg(on ? t.selected : t.surface)
         .hover((s) => s.bg(on ? t.selected : t.hover))
-        .drag_paths([item.path])
+        .drag_paths([item.path], ...(item.machine ? [{ on: item.machine }] : []))
         .on_click((e, cx) => {
           cx.stop_propagation();
-          this.selected = item.path;
-          if (e.click_count === 2) this.openViewer(list, item.path);
+          this.selected = keyOf(item);
+          if (e.click_count === 2) this.openViewer(list, keyOf(item));
           cx.notify();
         })
         .child(div().flex_none().w(76).h(44).rounded(4).overflow_hidden().bg(t.background).border_1().border_color(t.border)
@@ -307,7 +349,8 @@ export default class Screenshots extends View {
           .child(h_flex().gap(6).items_center().text_size(10.5).font_family(MONO).text_color(t.dim)
             .when(item.width > 0, (el) => el.child(`${item.width}×${item.height}`))
             .child(fmtAge(item.mtime))
-            .child(srcLabel)));
+            .child(srcLabel)
+            .child(div().min_w(0).truncate().child(item.machine ?? "here"))));
     };
 
     return v_flex().id("screenshots-root").size_full().min_h(0).rounded(10).overflow_hidden()
@@ -324,25 +367,26 @@ export default class Screenshots extends View {
         .child(div().text_size(11).font_family(MONO).text_color(t.dim).child(String(list.length)))
         .child(div().flex_1())
         .child(actionBtn("shots-folder", "+ Folder", (cx) => this.pickCustom(cx)))
-        .child(actionBtn("shots-refresh", "Refresh", (cx) => { this.busy = false; this.refresh(cx); })))
+        .child(actionBtn("shots-refresh", "Refresh", (cx) => { this.busy = false; this.refresh(cx); this.refreshRemote(cx); })))
       .child(h_flex().flex_none().px(10).py(6).gap(5).items_center().border_b(1).border_color(t.border).bg(t.chrome)
         .children(filters.map(([id, label]) => chip(id, label))))
       .when(Boolean(this.error), (el) => el.child(div().flex_none().px(10).py(6).text_size(11).text_color(t.blocked).child(this.error)))
+      .when(Boolean(this.remoteError), (el) => el.child(div().flex_none().px(10).py(6).text_size(11).text_color(t.blocked).child(this.remoteError)))
       .when(Boolean(current), (el) => el.child(v_flex().flex_none().p(10).gap(6).border_b(1).border_color(t.border).bg(t.chrome)
         .child(div().id("shot-preview").w_full().h(previewH).rounded(6).overflow_hidden().bg(t.background)
           .border_1().border_color(t.border).flex().items_center().justify_center().cursor_pointer()
           .tooltip("Click to view full size · Drag into a terminal to attach")
-          .drag_paths([current.path])
-          .on_click((_e, cx) => { cx.stop_propagation(); this.openViewer(list, current.path); })
+          .drag_paths([current.path], ...(current.machine ? [{ on: current.machine }] : []))
+          .on_click((_e, cx) => { cx.stop_propagation(); this.openViewer(list, keyOf(current)); })
           .child(image(current.asset).w(Math.round(Math.min(previewW, previewH * ratio))).h(Math.round(Math.min(previewH, previewW / ratio)))))
         .child(h_flex().gap(6).items_center()
           .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(current.name))
           .child(div().flex_none().text_size(10.5).font_family(MONO).text_color(t.dim)
-            .child(`${current.width > 0 ? `${current.width}×${current.height} · ` : ""}${fmtSize(current.size)} · ${fmtAge(current.mtime)}`)))
+            .child(`${current.width > 0 ? `${current.width}×${current.height} · ` : ""}${fmtSize(current.size)} · ${fmtAge(current.mtime)}${current.machine ? ` · ${current.machine}` : ""}`)))
         .child(h_flex().gap(6).items_center()
-          .child(actionBtn("shot-expand", "Expand", () => this.openViewer(list, current.path), true))
+          .child(actionBtn("shot-expand", "Expand", () => this.openViewer(list, keyOf(current)), true))
           .child(actionBtn("shot-copy", this.copiedPath === current.path ? "Copied!" : "Copy path", (cx) => this.copyPath(current.path, cx)))
-          .child(actionBtn("shot-open", "Open", () => { openExternal(current.path).catch(() => {}); })))))
+          .child(actionBtn("shot-open", "Open", () => { openExternal(current.local ?? current.path).catch(() => {}); })))))
       .child(v_flex().id("shots-list").flex_1().min_h(0).p(8).gap(6).overflow_y_scrollbar()
         .when(list.length === 0, (el) => el.child(div().p(12).text_size(12).text_color(t.dim)
           .child("No screenshots found yet. Shots saved in /tmp, ~/Pictures/Screenshots, or your space folder appear here automatically.")))
