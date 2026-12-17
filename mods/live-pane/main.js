@@ -10,7 +10,7 @@ import { shared, panes, props, run, theme, home, layout } from "herdr";
 
 function livePane(p) {
   const loc = shared("hyperspace.locations")?.[p?.terminal];
-  return loc && loc.original === p.cwd ? { ...p, cwd: loc.cwd, branch: loc.branch } : p;
+  return loc && (loc.original === p.cwd || loc.cwd === p.cwd) ? { ...p, cwd: loc.cwd, branch: loc.branch } : p;
 }
 
 // Match the first visible tab frame, including the active child of a stack.

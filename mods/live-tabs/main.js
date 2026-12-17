@@ -4,7 +4,7 @@ import { appHome, setShared, spaces, panes, agents, run, openOverlay, theme, win
 
 function livePane(p) {
   const loc = shared("hyperspace.locations")?.[p?.terminal];
-  return loc && loc.original === p.cwd ? { ...p, cwd: loc.cwd, branch: loc.branch } : p;
+  return loc && (loc.original === p.cwd || loc.cwd === p.cwd) ? { ...p, cwd: loc.cwd, branch: loc.branch } : p;
 }
 
 function find(node, id) {
@@ -34,8 +34,9 @@ export default class Tabs extends View {
       let next = {};
       try {
         const r = await exec("python3", [appHome() + "/mods/live-tabs/live.py", ...ids], { timeout: 4000 });
-        if (r.code === 0) next = JSON.parse(r.stdout);
-      } catch (e) { console.warn("live-tabs: " + e); }
+        if (r.code !== 0) return;
+        next = JSON.parse(r.stdout);
+      } catch (e) { console.warn("live-tabs: " + e); return; }
       finally { this.reading = false; }
       if (JSON.stringify(shared("hyperspace.locations")) !== JSON.stringify(next))
         setShared("hyperspace.locations", next);
@@ -84,7 +85,7 @@ export default class Tabs extends View {
     localStorage.setItem("panel-last", JSON.stringify(now));
   }
 
-  // The repository a folder belongs to. A worktree gives the repository it was made from.
+  // Use the worktree root even when the terminal is in a subfolder.
   // Answers with what is known now; the first time, git is asked and the bar redraws.
   repo(cwd, on, cx) {
     if (!cwd || checking()) return null;
@@ -93,7 +94,7 @@ export default class Tabs extends View {
     this.repos.set(key, { name: null, at: Date.now() });
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on, timeout: 10000 });
+        const r = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on, timeout: 10000 });
         if (r.code !== 0) return;
         const name = base(r.stdout.trim().replace(/\/\.git\/?$/, "")).replace(/\.git$/, "");
         this.repos.set(key, { name, at: Date.now() });
@@ -117,7 +118,7 @@ export default class Tabs extends View {
       const heroes = crew.map(p => heroName(p.terminal)).filter(Boolean).join(" + ");
       const name = c.named ? c.name : heroes || program?.name || "Terminal";
       const repo = this.repo(lead?.cwd, space.machine, cx) ?? (lead?.cwd ? base(lead.cwd) : null);
-      const place = [repo, lead?.branch].filter(Boolean).join(" · ");
+      const place = repo?.endsWith("-" + lead?.branch) ? repo : [repo, lead?.branch].filter(Boolean).join(" · ");
       return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)
         .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover))
