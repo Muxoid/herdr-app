@@ -1,6 +1,7 @@
 // Per-agent usage metrics for the selected space: context, tokens, cache, and a blink
 // for agents that need a human (blocked) or are waiting on other agents.
-// Data: Claude Code transcripts and Codex rollouts, read in WSL by collect.py. Read-only; no network.
+// Data: Claude Code transcripts and Codex rollouts, read by collect.py on each machine that has agents (in WSL on
+// Windows). Read-only; no network.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, HoverCard } from "gpui-base";
 import { avatar, animated } from "./avatar.js";
@@ -27,6 +28,22 @@ const AUTO_MS = 8000; // play: how long each tab stays before the next
 const COLLECT_MS = 120000;
 const STUCK_MS = COLLECT_MS + 15000; // a collector run older than this is treated as hung
 const scriptPath = () => wslPath(appHome()) + "/mods/agent-metrics/collect.py";
+
+// Agents on another machine (`hc machine ls`) keep their transcripts and quota there, so the collector and
+// quota.py run there too: from that machine's own copy of this config (its HERDR_APP_HOME, else
+// ~/.config/herdr-app), reading its own ~/.claude.
+const machineOf = (address) => { const i = (address ?? "").lastIndexOf("/"); return i > 0 ? address.slice(0, i) : null; };
+const REMOTE_MOD = '"${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods/agent-metrics"';
+const runOn = (machine, script, timeout) => exec("sh", ["-c", `exec python3 ${REMOTE_MOD}/${script}`], { on: machine, timeout });
+const where = (machine) => machine ?? "this computer";
+// A collector's output with its machine on it: sessions say where they run, and a sender ("t7", an address
+// on that machine) gets the machine's prefix, as Herdr writes that terminal's address here.
+function onMachine(data, machine) {
+  const sessions = (data?.sessions ?? []).map((s) => ({ ...s, machine }));
+  const events = (data?.events ?? []).map((e) => machine
+    ? { ...e, id: `${machine}:${e.id}`, from: e.from && !e.from.includes("/") ? `${machine}/${e.from}` : e.from } : e);
+  return { ...data, sessions, events };
+}
 
 // Low-poly rainbow border for a working agent's card: flat rainbow facets, alternately lit and shaded,
 // stepping one facet per tick (the avatar's 200ms timer). An overlay: no size change, takes no clicks.
@@ -64,11 +81,11 @@ export default class AgentMetrics extends View {
     // The same mod draws the panel and, as a dialog (role "detail"), one agent's details.
     this.role = blockProps()?.role ?? "panel";
     if (this.role === "detail") { this.addr = blockProps()?.address ?? null; cx.timer.every(1000, (cx) => cx.notify()); return; }
-    this.data = null;      // last collector output
+    this.data = null;      // every machine's last collector output, merged (merge())
     this.error = null;
+    this.reads = {};       // machine ("" for this one) -> { busy, since, run, data, error }
     this.created = {};     // terminal address -> created_ms (never changes)
     this.width = 300;
-    this.busy = false;
     this.tick = 0; this.anim = false;
     this.auto = false; this.autoAt = 0; // play/pause: rotate the tabs
    
@@ -78,7 +95,7 @@ export default class AgentMetrics extends View {
     cx.timer.every(FRAME_MS, (cx) => { if (this.anim) { this.tick++; cx.notify(); } });
     cx.timer.every(1000, (cx) => {
       const rt = shared(RETRY_KEY);
-      if (typeof rt === "number" && rt > (this.retryAt ?? 0)) { this.retryAt = rt; this.busy = false; this.refresh(cx); }
+      if (typeof rt === "number" && rt > (this.retryAt ?? 0)) { this.retryAt = rt; for (const r of Object.values(this.reads)) r.busy = false; this.refresh(cx); }
       if (!this.auto || Date.now() - this.autoAt < AUTO_MS) return;
       const order = ["total", "turn", "cost"];
       this.view = order[(order.indexOf(this.view) + 1) % order.length];
@@ -92,18 +109,36 @@ export default class AgentMetrics extends View {
     this.refreshQuota(cx);
   }
 
-  // Account quota (quota.py): every QUOTA_MS, and on the QUOTA block's refresh click.
+  // The machines with live terminals, this one first (null).
+  machines() {
+    return [null, ...new Set(terminals().filter((x) => x.state === "live").map((x) => machineOf(x.address)).filter(Boolean))];
+  }
+
+  // Account quota (quota.py): every QUOTA_MS, and on the QUOTA block's refresh click. Read on every machine
+  // with terminals, since each agent saves its quota where it runs; per provider, the reading with windows
+  // wins, the newest of those first.
   refreshQuota(cx) {
     if (this.quotaBusy) return;
     this.quotaBusy = true;
     cx.spawn(async (cx) => {
-      try {
-        const r = await exec("python3", [appHome() + "/mods/agent-metrics/quota.py"], { timeout: 40000 });
-        if (r.code !== 0) throw new Error((r.stderr || "quota.py failed").trim().split("\n").pop());
-        this.quota = JSON.parse(r.stdout); this.quotaError = null;
-      } catch (e) {
-        this.quotaError = String(e?.message ?? e);
+      const read = async (m) => {
+        try {
+          const r = await (m ? runOn(m, "quota.py", 40000) : exec("python3", [appHome() + "/mods/agent-metrics/quota.py"], { timeout: 40000 }));
+          if (r.code !== 0) throw new Error((r.stderr || "quota.py failed").trim().split("\n").pop());
+          return { m, data: JSON.parse(r.stdout) };
+        } catch (e) { return { m, error: `${where(m)}: ${e?.message ?? e}` }; }
+      };
+      const got = await Promise.all(this.machines().map(read));
+      const better = (a, b) => (b.windows?.length ? 1 : 0) - (a.windows?.length ? 1 : 0) || (b.as_of ?? 0) - (a.as_of ?? 0);
+      const byId = new Map();
+      for (const p of got.flatMap((g) => g.data?.providers ?? [])) {
+        const have = byId.get(p.id);
+        if (!have || better(have, p) > 0) byId.set(p.id, p);
       }
+      const ok = got.filter((g) => g.data);
+      if (ok.length) this.quota = { at: Math.max(...ok.map((g) => g.data.at ?? 0)), providers: [...byId.values()] };
+      const errs = got.filter((g) => g.error).map((g) => g.error);
+      this.quotaError = errs.length ? errs.join(" · ") : null;
       this.quotaBusy = false;
       cx.notify();
     });
@@ -150,40 +185,65 @@ export default class AgentMetrics extends View {
       .children(provs.map(prov));
   }
 
+  // One collector run per machine with live terminals, each on its own, so a slow or unreachable machine
+  // never holds up the others. A machine whose terminals are all gone is forgotten.
   refresh(cx) {
+    const machines = this.machines(), keys = new Set(machines.map((m) => m ?? ""));
+    let gone = false;
+    for (const k of Object.keys(this.reads)) if (!keys.has(k)) { delete this.reads[k]; gone = true; }
+    if (gone) this.merge();
+    for (const m of machines) this.collect(m, cx);
+  }
+
+  collect(machine, cx) {
+    const read = (this.reads[machine ?? ""] ??= { busy: false, since: 0, run: 0, data: null, error: null });
     // A run that hangs (hc or exec never answers) must not freeze the numbers for good: after STUCK_MS the
     // next tick starts a new run, and the stale one is ignored when it finally ends.
-    if (this.busy && Date.now() - this.busySince < STUCK_MS) return;
-    this.busy = true;
-    this.busySince = Date.now();
-    const run = (this.run = (this.run ?? 0) + 1);
+    if (read.busy && Date.now() - read.since < STUCK_MS) return;
+    read.busy = true;
+    read.since = Date.now();
+    const run = ++read.run;
     cx.spawn(async (cx) => {
       // cx.sleep is the runtime's timer (there is no setTimeout in a mod).
       const within = (p, ms) => Promise.race([p, cx.sleep(ms).then(() => { throw new Error("timeout"); })]);
       try {
-        for (const a of terminals().filter((x) => x.state === "live")) {
+        for (const a of terminals().filter((x) => x.state === "live" && machineOf(x.address) === machine)) {
           if (this.created[a.address]) continue;
           try { this.created[a.address] = JSON.parse((await within(hc(["get", a.address, "--json"]), 10000)).stdout).created_ms ?? 0; }
           catch (e) { this.created[a.address] = 0; }
         }
         const win = window()?.platform === "windows";
-        const r = await within(win
+        const r = await within(machine ? runOn(machine, "collect.py", COLLECT_MS) : win
           ? exec("wsl.exe", ["-d", DISTRO, "python3", scriptPath(), wslPath(home()) + "/.claude"], { timeout: COLLECT_MS })
           : exec("python3", [scriptPath(), home() + "/.claude"], { timeout: COLLECT_MS }), COLLECT_MS + 5000);
-        if (run !== this.run) return;
-        if (r.code !== 0) throw new Error((r.stderr || "collector failed").split("\n").slice(-2).join(" "));
-        this.data = JSON.parse(r.stdout);
-        this.error = null;
-        this.publishFlow();
-        this.publishDetail();
+        if (run !== read.run) return;
+        if (r.code !== 0) throw new Error((r.stderr || "collector failed").trim().split("\n").slice(-2).join(" "));
+        read.data = onMachine(JSON.parse(r.stdout), machine);
+        read.error = null;
       } catch (e) {
-        this.error = String(e?.message ?? e);
-        // The Flow tab says the feed is down (it draws no sends meanwhile).
-        if (shared(FLOW_KEY)?.ok || shared(FLOW_KEY)?.error !== this.error) { this.flowSig = null; setShared(FLOW_KEY, { ok: false, at: Date.now(), error: this.error, events: [] }); }
+        if (run !== read.run) return;
+        // A machine's last good reading stays (shown as stale) until it reads again.
+        read.error = machine ? `${where(machine)}: ${e?.message ?? e}` : String(e?.message ?? e);
       }
-      if (run === this.run) this.busy = false;
+      read.busy = false;
+      this.merge();
       cx.notify();
     });
+  }
+
+  // Every machine's reading as one collector output, then published to the Flow tab and the detail dialog.
+  merge() {
+    const reads = Object.values(this.reads), ok = reads.filter((r) => r.data);
+    this.data = ok.length ? {
+      now: Math.max(...ok.map((r) => r.data.now ?? 0)),
+      sessions: ok.flatMap((r) => r.data.sessions),
+      events: ok.flatMap((r) => r.data.events).sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0)),
+    } : null;
+    const errs = reads.filter((r) => r.error).map((r) => r.error);
+    this.error = errs.length ? errs.join(" · ") : null;
+    if (this.data) { this.publishFlow(); this.publishDetail(); }
+    // With nothing read anywhere, the Flow tab says the feed is down (it draws no sends meanwhile).
+    else if (this.error && (shared(FLOW_KEY)?.ok || shared(FLOW_KEY)?.error !== this.error)) { this.flowSig = null; setShared(FLOW_KEY, { ok: false, at: Date.now(), error: this.error, events: [] }); }
   }
 
   // Every agent of every space and their live sub-agent terminals, as match() wants them.
@@ -233,7 +293,13 @@ export default class AgentMetrics extends View {
       || panes().find((p) => p.terminal === addr)?.title
       || terminals().find((x) => x.address === addr)?.title;
     const folderOf = (addr) => normPath(cwds[addr] ?? terminals().find((x) => x.address === addr)?.cwd);
-    return matchSessions(this.data?.sessions ?? [], list, { created: this.created, titleOf, folderOf, kinds });
+    // A terminal only gets a session from its own machine: two machines can share folders and titles.
+    const sessions = this.data?.sessions ?? [], out = {};
+    for (const m of new Set(list.map((a) => machineOf(a.address)))) {
+      Object.assign(out, matchSessions(sessions.filter((s) => (s.machine ?? null) === m), list.filter((a) => machineOf(a.address) === m),
+        { created: this.created, titleOf, folderOf, kinds }));
+    }
+    return out;
   }
 
   // Brutalist summary: big mono numbers, thick borders, solid blocks. Turns red and blinks when someone is needed.
@@ -609,7 +675,7 @@ export default class AgentMetrics extends View {
             .tooltip(this.error).child(`${this.data ? "STALE · " : ""}READ FAILED: ${this.error}`))
           .child(div().id("metrics-retry").flex_none().px(6).h(18).flex().items_center().cursor_pointer()
             .text_size(10.5).font_family(MONO).font_black().border(2).border_color(t.blocked).text_color(t.blocked)
-            .on_click((_e, cx) => { cx.stop_propagation(); this.busy = false; this.refresh(cx); cx.notify(); })
+            .on_click((_e, cx) => { cx.stop_propagation(); for (const r of Object.values(this.reads)) r.busy = false; this.refresh(cx); cx.notify(); })
             .child("RETRY"))))
         .child(this.quotaBlock(t))
         // First read pending: the shape of the cards, pulsing, instead of an empty list.
