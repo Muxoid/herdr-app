@@ -2,7 +2,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, settings, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, hc, checking } from "herdr";
+import { exec, agents, settings, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, hc, checking } from "herdr";
 import { parseContext, parseModel } from "./agent-stats.js";
 import { pickHero, drawEdition } from "./casting.js";
 
@@ -61,10 +61,31 @@ const kidStatus = (k, listed) => {
 const SORTS = [
   { id: "priority", label: "Priority", icon: "clock" },
   { id: "grouped", label: "Grouped by space", icon: "layers" },
+  { id: "repo", label: "Grouped by git repository", icon: "git-branch" },
 ];
+// Agents with no repository found (yet) go last, under this.
+const NO_REPO = "No git repository";
 const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
 const SECTION = { 4: "Needs you", 3: "Done", 2: "Working", 1: "Idle" };
 const SECTION_STATUS = { 4: "blocked", 3: "done", 2: "working" };
+
+// Branch colors come from the Git tree panel, which shares the color it draws each branch in.
+// A repository it hasn't shown yet gets its palette: blue for master and main, and a color
+// picked by name for any other branch.
+const MAIN_COLOR = "#5b9cf0";
+const LANE_COLORS = ["#4cb782", "#e0b04a", "#b48af0", "#3fb6c4", "#e57fae", "#9bb35a", "#d98a5a"];
+function hashName(s) {
+  let h = 0;
+  for (const ch of s) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return h;
+}
+function branchColor(known, cwd, branch) {
+  if (!branch) return null;
+  // The repository the folder is in, the deepest if several hold it; else any that has the branch.
+  const tops = Object.keys(known).filter((top) => cwd && (cwd === top || cwd.startsWith(top + "/"))).sort((a, b) => b.length - a.length);
+  for (const top of [...tops, ...Object.keys(known)]) if (known[top]?.[branch]) return known[top][branch];
+  return branch === "master" || branch === "main" ? MAIN_COLOR : LANE_COLORS[hashName(branch) % LANE_COLORS.length];
+}
 
 function duration(ms) {
   const m = Math.floor(ms / 60000);
@@ -104,6 +125,7 @@ const moodOf = (status, workingFor) =>
   status === "working" ? (ROAD_STAGES.find((s) => workingFor >= s.after)?.mood ?? MOOD.working) : (MOOD[status] ?? "");
 const titleCase = (s) => s[0].toUpperCase() + s.slice(1);
 const STATS_PERIOD = 15000;
+const REPO_PERIOD = 10000;   // how often each agent's git repository is looked up
 const CTX_WARN = 50;
 const CTX_DANGER = 80;
 const CTX_BAR_HEIGHT = 3;
@@ -176,6 +198,32 @@ export default class Agents extends View {
     if (checking()) return;
     cx.timer.every(STATS_PERIOD, (cx) => this.readStats(cx));
     this.readStats(cx);
+    // The git repository each agent's folder belongs to: { cwd: name }. Worktrees count as
+    // their main repository, so empire-japan is under empire.
+    this.repoOf = {};
+    cx.timer.every(REPO_PERIOD, (cx) => this.readRepos(cx));
+    this.readRepos(cx);
+  }
+
+  readRepos(cx) {
+    const ids = new Set(agents().filter((a) => !a.address.includes("/")).map((a) => a.pane));
+    const folders = [...new Set(panes().filter((p) => ids.has(p.pane) && p.cwd).map((p) => p.cwd))];
+    cx.spawn(async (cx) => {
+      const next = {};
+      await Promise.all(folders.map(async (cwd) => {
+        try {
+          const r = await exec("git", ["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, timeout: 5000 });
+          if (r.code !== 0) return;
+          const common = r.stdout.trim().replace(/\/+$/, "");
+          const parts = common.split("/").filter(Boolean);
+          // ~/AI/empire/.git → empire; a bare repository is named by its own folder.
+          next[cwd] = (parts.at(-1) === ".git" ? parts.at(-2) : parts.at(-1)?.replace(/\.git$/, "")) ?? cwd;
+        } catch (e) { console.warn(`squadron: could not read the repository of ${cwd}: ${e?.message ?? e}`); }
+      }));
+      if (JSON.stringify(next) === JSON.stringify(this.repoOf)) return;
+      this.repoOf = next;
+      cx.notify();
+    });
   }
 
   readStats(cx) {
@@ -353,9 +401,15 @@ export default class Agents extends View {
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
     const byPriority = sort.id === "priority";
+    const byRepo = sort.id === "repo";
+    const cwdOf = new Map(panes().map((p) => [p.pane, p.cwd]));
+    const repoName = (a) => this.repoOf?.[cwdOf.get(a.pane)] ?? NO_REPO;
     const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => RANK[kidStatus(s.t, this.listed)] ?? 0))]));
     const rankOf = (a) => urgency.get(a.address);
     if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
+    // By repository: repositories by name (none last), the most urgent agent first in each.
+    if (byRepo) list = [...list].sort((x, y) => (repoName(x) === NO_REPO) - (repoName(y) === NO_REPO) || repoName(x).localeCompare(repoName(y))
+      || rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
     const pinned = list.filter((a) => a.pinned);
     const rest = list.filter((a) => !a.pinned);
     list = [...pinned, ...rest];
@@ -398,7 +452,12 @@ export default class Agents extends View {
     // agent's own title, never an automatic tab number unless two rows would
     // otherwise read the same.
     // Read the pane snapshot once: every host read copies the whole list into JS.
-    const leads = leadPanes(panes());
+    const paneList = panes();
+    const leads = leadPanes(paneList);
+    // The branch checked out in each agent's live folder (the one its pane header names), in the Git tree's color.
+    const known = shared("git-tree.colors") ?? {};
+    const branches = new Map(paneList.filter((p) => p.branch).map((p) => [p.pane, { name: p.branch, color: branchColor(known, p.cwd, p.branch) }]));
+    const branchOf = (a) => branches.get(a.pane) ?? null;
     const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
     const labels = new Map(list.map(a => {
       const tab = tabs.get(a.tab);
@@ -428,6 +487,7 @@ export default class Agents extends View {
           .flex_none()
           .items_center()
           .gap(4)
+          .when(Boolean(branchOf(a)), (el) => el.border_l(3).border_color(branchOf(a).color))
           .when(a.focused, (el) => el.bg(t.selected))
           .hover((s) => s.bg(t.hover))
           .when(Boolean(hero), (el) => el.tooltip(edition?.name ?? heroName(hero)))
@@ -457,18 +517,21 @@ export default class Agents extends View {
         .child(svg(`mods/workspace-chrome/${isPinned ? "pin-off" : "pin"}.svg`).size(13));
       // Under a space header the space goes without saying; an automatic tab number says nothing.
       // Without a space header above (priority, pinned) the row names its space.
-      const full = byPriority || isPinned;
+      const full = byPriority || byRepo || isPinned;
       const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
       const sprite = hero ? heroSprite(edition?.sprite ?? hero, a.status, SPRITE_SIZE, this.tick) : pic;
       const stat = this.stats[a.address];
       const hasCtx = stat?.ctx != null;
       const place = full ? name : null;
       const session = full ? more : name;
-      const lineCount = [hero, stat?.model, place, session, hasCtx].filter(Boolean).length;
+      const branch = branchOf(a);
+      const lineCount = [hero, stat?.model || branch, place, session, hasCtx].filter(Boolean).length;
+      const cardHeight = CARD_PADDING_Y + Math.max(lineCount * CARD_LINE_HEIGHT, SPRITE_SIZE);
       return h_flex()
         .id(`ag-${a.address}`)
         .px(8)
-        .h(CARD_PADDING_Y + Math.max(lineCount * CARD_LINE_HEIGHT, SPRITE_SIZE))
+        .when(Boolean(branch), (el) => el.pl(5))
+        .h(cardHeight)
         .my(2)
         .flex_none()
         .rounded(8)
@@ -485,6 +548,7 @@ export default class Agents extends View {
           cx.notify();
         })
         .on_click(() => run("pane.focus", { pane: a.pane }))
+        .when(Boolean(branch), (el) => el.child(div().w(3).h(cardHeight - 16).mr(-3).flex_none().rounded(2).bg(branch.color)))
         .when(Boolean(sprite), el => el.child(div().id(`agent-fold-${a.address}`)
           .when(subs.length > 0, el => el.on_click((_e, cx) => {
             cx.stop_propagation();
@@ -496,7 +560,11 @@ export default class Agents extends View {
             .child(div().min_w(0).truncate().font_semibold().text_color(t.foreground).child(edition?.name ?? heroName(hero)))
             .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(moodOf(a.status, when ? now - when : 0)))))
           .child(v_flex().min_w(0).gap(1).text_size(hero ? 11.5 : 13)
-            .when(Boolean(stat?.model), el => el.child(div().min_w(0).truncate().text_color(idle || hero ? t.muted : t.foreground).child(stat.model)))
+            .when(Boolean(stat?.model || branch), el => el.child(h_flex().min_w(0).gap(6).items_center()
+              .when(Boolean(stat?.model), el => el.child(div().flex_none().text_color(idle || hero ? t.muted : t.foreground).child(stat.model)))
+              .when(Boolean(branch), el => el.child(h_flex().min_w(0).gap(3).items_center().text_color(branch.color)
+                .child(svg("mods/workspace-chrome/git-branch.svg").size(10).flex_none())
+                .child(div().min_w(0).truncate().child(branch.name))))))
             .when(Boolean(place), el => el.child(div().min_w(0).truncate().font_semibold().text_color(t.foreground).child(place)))
             .when(Boolean(session), el => el.child(div().min_w(0).truncate().text_color(t.dim).child(session))))
           .when(hasCtx, el => el.child(this.ctxBar(t, stat.ctx))))
@@ -512,9 +580,9 @@ export default class Agents extends View {
     const groups = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }] : [];
     for (const a of rest) {
       const r = rankOf(a) || RANK.idle;
-      const id = byPriority ? `sec-${r}` : `sp-${a.space}`;
+      const id = byPriority ? `sec-${r}` : byRepo ? `repo-${repoName(a)}` : `sp-${a.space}`;
       if (groups.at(-1)?.id === id) groups.at(-1).members.push(a);
-      else groups.push({ id, label: byPriority ? SECTION[r] : a.space_name || "", status: byPriority ? SECTION_STATUS[r] : null, members: [a] });
+      else groups.push({ id, label: byPriority ? SECTION[r] : byRepo ? repoName(a) : a.space_name || "", status: byPriority ? SECTION_STATUS[r] : null, repo: byRepo, members: [a] });
     }
 
     // A group's header; it folds the group. Folded, it says how many and the most urgent state.
@@ -537,7 +605,12 @@ export default class Agents extends View {
           open ? this.folded.add(g.id) : this.folded.delete(g.id);
           cx.notify();
         })
+        .when(Boolean(g.repo) && g.label !== NO_REPO, (el) => el.child(svg("mods/workspace-chrome/git-branch.svg").size(11).flex_none().text_color(t.dim)))
         .child(div().truncate().text_color(t[g.status] ?? t.dim).child(g.label))
+        .when(Boolean(g.repo) && open, (el) => {
+          const names = [...new Set(g.members.map((a) => branchOf(a)?.name).filter(Boolean))];
+          return el.when(names.length > 0, (el) => el.child(div().min_w(0).truncate().text_color(t.dim).child(`${names.length} ${names.length === 1 ? "branch" : "branches"}`)));
+        })
         .when(byPriority || !open, (el) => el.child(div().text_color(t.dim).child(String(g.members.length))))
         .child(div().flex_1())
         .when(!open, (el) => el
@@ -572,7 +645,7 @@ export default class Agents extends View {
                 .text_size(11)
                 .text_color(t.dim)
                 .hover((s) => s.text_color(t.foreground))
-                .on_click(() => openOverlay({ mod: "squadron", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }))
+                .on_click(() => openOverlay({ mod: "squadron", kind: "popup", width: 230, height: 175, props: { sortMenu: true } }))
                 .tooltip(`Sort agents: ${sort.label}`)
                 .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(14)),
             ),

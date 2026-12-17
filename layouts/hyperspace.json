@@ -79,7 +79,7 @@
           "id": "tabs",
           "type": "block",
           "content": {
-            "mod": "tabs-metrics"
+            "mod": "live-tabs"
           },
           "size": {
             "px": 42
@@ -98,7 +98,7 @@
                 "pane": {
                   "header": {
                     "content": {
-                      "mod": "pane"
+                      "mod": "live-pane"
                     },
                     "reveal": "always",
                     "height": 30,

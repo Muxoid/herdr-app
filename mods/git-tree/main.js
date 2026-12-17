@@ -3,7 +3,7 @@
 // Read only: it runs `git status`, `git log`, `git rev-list`, `git for-each-ref` and `git show`, never anything that changes the repo.
 import { View, div, svg, list } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar } from "gpui-base";
-import { spaces, panes, focused, agents, exec, appHome, checking, window, theme } from "herdr";
+import { spaces, panes, focused, agents, exec, appHome, checking, window, theme, shared, setShared } from "herdr";
 import { LOG_FORMAT, parseLog, parseStatus, mainline, layoutGraph } from "./graph.js";
 
 const MONO = "JetBrains Mono";
@@ -18,6 +18,30 @@ const DOT = 8;
 const MAIN_COLOR = "#5b9cf0";
 const LANE_COLORS = ["#4cb782", "#e0b04a", "#b48af0", "#3fb6c4", "#e57fae", "#9bb35a", "#d98a5a"];
 const laneColor = (i) => (i === 0 ? MAIN_COLOR : LANE_COLORS[(i - 1) % LANE_COLORS.length]);
+// Shared with the agents list (squadron): { [repository folder]: { [branch]: its lane's color } }.
+const COLORS_KEY = "git-tree.colors";
+
+// Each branch's color is the column its newest commit is drawn in. A local branch wins over
+// origin's copy; one only on the server goes by its name without "origin/".
+function branchColors(rows) {
+  const out = {};
+  for (const kind of ["remote", "local"]) {
+    for (const r of rows) for (const ref of r.refs) {
+      if (ref.kind !== kind) continue;
+      out[kind === "remote" ? ref.name.replace(/^[^/]+\//, "") : ref.name] = laneColor(r.lane);
+    }
+  }
+  return out;
+}
+
+// Adds what this repository's tree shows to what other repositories showed before.
+function publishColors(top, rows) {
+  if (!top || !rows.length) return;
+  const all = shared(COLORS_KEY) ?? {};
+  const next = { ...(all[top] ?? {}), ...branchColors(rows) };
+  if (JSON.stringify(next) === JSON.stringify(all[top])) return;
+  setShared(COLORS_KEY, { ...all, [top]: next });
+}
 const BLINK_MS = 1000;
 // Master wherever it exists. The brackets make each an exact name: git adds "/*" to a plain one.
 const MAIN_REFS = ["--branches=[m]aster", "--branches=[m]ain", "--remotes=[o]rigin/master", "--remotes=[o]rigin/main"];
@@ -195,6 +219,7 @@ export default class GitTree extends View {
         this.sig = sig; this.branches = branches; this.status = status; this.error = error; this.at = at; this.top = top;
         const commits = parseLog(log);
         this.rows = layoutGraph(commits, mainline(commits));
+        publishColors(top, this.rows);
         cx.notify();
       }
       if (this.again) { this.again = false; this.refresh(cx); }
