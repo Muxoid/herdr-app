@@ -2,16 +2,19 @@
 """Account quota for the Metrics QUOTA block. Prints one JSON object:
 
   {"at": ms, "providers": [{"id", "name", "as_of": ms|null, "error": str|null,
-                            "windows": [{"group", "name", "used": 0-100|null, "resets": ms|null, "off": bool}]}]}
+                            "windows": [{"group", "name", "used": 0-100|null, "resets": ms|null, "off": bool,
+                                         "left", "total", "unit": only for a balance}]}]}
 
   claude       the last rate_limits Claude Code gave its status line (claude_statusline.py saves them)
   antigravity  `agy usage --json` (per model group: weekly and 5-hour limits, as % remaining)
   codex        the last rate limits Codex wrote into a rollout (5-hour and weekly windows)
-Read-only, no credentials. Every reading is saved to data/agent-metrics/quota.db (SQLite): the latest per
+  quotas/*.py  every other tool with a cap or a balance, one file each (PixelLab, ...): see quotas/__init__.py
+Read-only. The three above use no credentials; a file in quotas/ may use the tool's own configured key. Every reading is saved to data/agent-metrics/quota.db (SQLite): the latest per
 window, plus a history. A source with nothing to report now (Codex maxed out, no recent session) shows its
 last saved reading instead, with its age, so the weekly allotment is never lost.
 """
-import glob, json, os, shutil, sqlite3, subprocess, sys, time
+import glob, importlib, json, os, shutil, sqlite3, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 HERDR = os.environ.get("HERDR_APP_HOME") or os.path.join(os.path.expanduser("~"), ".config", "herdr-app")
@@ -165,6 +168,11 @@ def db_open():
         CREATE TABLE IF NOT EXISTS history (provider TEXT, grp TEXT, win TEXT, used REAL, resets INTEGER,
             as_of INTEGER, PRIMARY KEY (provider, grp, win, as_of));
     """)
+    for table in ("latest", "history"):  # a balance's amounts, added later than the tables
+        have = {c[1] for c in db.execute(f"PRAGMA table_info({table})")}
+        for col, kind in (("left_amt", "REAL"), ("total_amt", "REAL"), ("unit", "TEXT")):
+            if col not in have:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
     return db
 
 
@@ -174,32 +182,52 @@ def db_save(db, p):
         return
     db.execute("DELETE FROM latest WHERE provider = ?", (p["id"],))
     for w in p["windows"]:
-        db.execute("INSERT OR REPLACE INTO latest VALUES (?,?,?,?,?,?,?,?)",
-                   (p["id"], p["name"], w["group"], w["name"], w["used"], w["resets"], int(w["off"]), p["as_of"]))
-        db.execute("INSERT OR IGNORE INTO history VALUES (?,?,?,?,?,?)",
-                   (p["id"], w["group"], w["name"], w["used"], w["resets"], p["as_of"]))
+        db.execute("INSERT OR REPLACE INTO latest (provider, name, grp, win, used, resets, off, as_of, left_amt, total_amt, unit) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                   (p["id"], p["name"], w["group"], w["name"], w["used"], w["resets"], int(w["off"]), p["as_of"], w.get("left"), w.get("total"), w.get("unit")))
+        db.execute("INSERT OR IGNORE INTO history (provider, grp, win, used, resets, as_of, left_amt, total_amt, unit) VALUES (?,?,?,?,?,?,?,?,?)",
+                   (p["id"], w["group"], w["name"], w["used"], w["resets"], p["as_of"], w.get("left"), w.get("total"), w.get("unit")))
 
 
 def db_saved(db, pid):
     """The provider's last saved reading; a window whose reset has passed since starts again at 0."""
-    rows = db.execute("SELECT name, grp, win, used, resets, off, as_of FROM latest WHERE provider = ? ORDER BY rowid", (pid,)).fetchall()
+    rows = db.execute("SELECT name, grp, win, used, resets, off, as_of, left_amt, total_amt, unit FROM latest WHERE provider = ? ORDER BY rowid", (pid,)).fetchall()
     if not rows:
         return None
     now = int(time.time() * 1000)
-    wins = [{"group": g, "name": w, "used": 0.0 if r and r < now else u, "resets": None if r and r < now else r, "off": bool(o)}
-            for _n, g, w, u, r, o, _a in rows]
+    wins = []
+    for _n, g, w, u, r, o, _a, left, total, unit in rows:
+        over = bool(r and r < now)
+        one = {"group": g, "name": w, "used": 0.0 if over else u, "resets": None if over else r, "off": bool(o)}
+        if left is not None:
+            one.update(left=total if over and total else left, total=total, unit=unit)
+        wins.append(one)
     return {"id": pid, "name": rows[0][0], "as_of": max(r[6] for r in rows), "error": None, "windows": wins, "saved": True}
 
 
+def sources():
+    """(id, read function) of every source: the agents here, then each file in quotas/."""
+    out = [("claude", claude), ("antigravity", antigravity), ("codex", codex)]
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in sorted(glob.glob(os.path.join(here, "quotas", "[!_]*.py"))):
+        name = os.path.basename(path)[:-3]
+        # imported inside the call, so a broken file only fails its own row
+        out.append((name, lambda name=name: importlib.import_module(f"quotas.{name}").read()))
+    return out
+
+
+def read_one(source):
+    pid, f = source
+    try:
+        return f()
+    except Exception as e:  # one source failing must not hide the others
+        return {"id": pid, "name": pid.upper(), "as_of": None, "error": str(e), "windows": []}
+
+
 def main():
-    out = []
-    for f in (claude, antigravity, codex):
-        try:
-            p = f()
-        except Exception as e:  # one source failing must not hide the other
-            p = {"id": f.__name__, "name": f.__name__.upper(), "as_of": None, "error": str(e), "windows": []}
-        if p:
-            out.append(p)
+    # together, so slow sources don't add up past the caller's timeout
+    srcs = sources()
+    with ThreadPoolExecutor(len(srcs)) as pool:
+        out = [p for p in pool.map(read_one, srcs) if p]
     try:
         db = db_open()
         with db:

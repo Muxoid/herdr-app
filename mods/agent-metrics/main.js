@@ -145,7 +145,8 @@ export default class AgentMetrics extends View {
   }
 
   // QUOTA block: one row per limit window (Claude 5H/7D, Antigravity per model group, Codex plan), used % as a
-  // bar, and when it resets. A source with no data says why instead of showing a guess.
+  // bar, and when it resets. A balance (a window with `left`: PixelLab, any file in quotas/) shows what is left
+  // instead of the %, and no bar when it has no cap. A source with no data says why instead of showing a guess.
   quotaBlock(t) {
     const MONO = "JetBrains Mono";
     const now = Date.now();
@@ -156,13 +157,17 @@ export default class AgentMetrics extends View {
       const used = w.used == null ? null : Math.max(0, Math.min(100, w.used));
       const hot = used != null && used >= QUOTA_HOT, full = used != null && used >= 100;
       const c = full || hot ? t.blocked : used != null && used >= 50 ? "#b09270" : t.working;
-      const tip = w.off ? `${p.name} ${w.group} ${w.name}: disabled` : `${p.name}${w.group ? " " + w.group : ""} ${w.name}: ${used == null ? "?" : Math.round(used)}% used${w.resets ? " · resets " + new Date(w.resets).toLocaleString() : ""}`;
+      const bal = w.left != null, amount = (n) => (w.unit === "usd" ? `$${n.toFixed(2)}` : Math.round(n).toLocaleString());
+      const short = !bal ? "" : w.left >= 10000 ? (w.unit === "usd" ? "$" : "") + fmt(w.left) : w.unit === "usd" ? (w.left >= 100 ? `$${Math.round(w.left)}` : amount(w.left)) : String(Math.round(w.left));
+      const resets = w.resets ? " · resets " + new Date(w.resets).toLocaleString() : "";
+      const tip = bal ? `${p.name}: ${amount(w.left)}${w.total ? ` of ${amount(w.total)}` : ""}${w.unit && w.unit !== "usd" ? " " + w.unit : ""} left${used == null ? "" : ` · ${Math.round(used)}% used`}${resets}`
+        : w.off ? `${p.name} ${w.group} ${w.name}: disabled` : `${p.name}${w.group ? " " + w.group : ""} ${w.name}: ${used == null ? "?" : Math.round(used)}% used${w.resets ? " · resets " + new Date(w.resets).toLocaleString() : ""}`;
       return h_flex().id(`q-${p.id}-${i}`).flex_none().h(16).gap(6).items_center().font_family(MONO).tooltip(tip)
         .child(div().flex_none().w(96).truncate().text_size(9.5).font_bold().text_color(t.muted).child(`${w.group ? w.group + " " : ""}${w.name}`))
-        .child(div().flex_1().min_w(0).h(8).border(1).border_color(t.border).bg(t.chrome)
+        .child(bal && used == null ? div().flex_1() : div().flex_1().min_w(0).h(8).border(1).border_color(t.border).bg(t.chrome)
           .when(used != null, (el) => el.child(div().h_full().w_full().flex().child(div().h_full().bg(c).flex_none().w(`${used}%`)))))
         .child(div().flex_none().w(40).text_size(10.5).font_black().text_color(w.off ? t.dim : full || hot ? t.blocked : t.foreground)
-          .when(full, (el) => el).child(w.off ? "OFF" : used == null ? "—" : `${Math.round(used)}%`))
+          .when(full, (el) => el).child(bal ? short : w.off ? "OFF" : used == null ? "—" : `${Math.round(used)}%`))
         .child(div().flex_none().w(44).text_size(9.5).text_color(t.dim).child(w.resets ? `↻${until(w.resets)}` : ""));
     };
     const prov = (p) => v_flex().flex_none().gap(2)
