@@ -10,6 +10,8 @@ import { exec, run, theme, focused, notify, appHome, keys, checking, nextCommand
 //    never sees the release, so a held key is followed by its auto-repeats and
 //    released when they stop. Keys that don't repeat (a macro key) are tap-only.
 //  - Right-click the button while recording: throw the clip away.
+// The Send button beside it presses Enter in the focused terminal, for using
+// the mouse alone. While recording it stops, types what was said and sends it.
 // It floats over the bottom-right of the terminal area, beside the prompt.
 // The work is in dictate.sh beside this file.
 
@@ -21,6 +23,8 @@ const REPEAT_DELAY_MS = 700;
 const RELEASE_GAP_MS = 220;
 // A button press held longer than this is push-to-talk; shorter is a tap.
 const HOLD_MS = 350;
+// Agents read an Enter right behind fast typing as part of a paste (a new line).
+const SEND_DELAY_MS = 400;
 
 export default class Dictate extends View {
   init(_props, cx) {
@@ -30,12 +34,15 @@ export default class Dictate extends View {
     this.take = 0;
     this.said = 0;
     this.hovered = false;
+    this.sendHovered = false;
+    this.sendAfter = false; // Send was clicked while recording or transcribing
     if (checking()) return;
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
         if (c === "toggle") this.key(cx);
         else if (c === "cancel") this.cancel(cx);
+        else if (c === "send") this.send(cx);
       }
     });
   }
@@ -104,6 +111,7 @@ export default class Dictate extends View {
 
   start(cx) {
     this.state = "recording";
+    this.sendAfter = false;
     this.message = null;
     this.held = false;
     this.startedAt = Date.now();
@@ -136,16 +144,18 @@ export default class Dictate extends View {
       const r = await exec(this.script, ["stop"], { timeout: 180000 })
         .catch((e) => ({ code: 1, stdout: "", stderr: String(e) }));
       this.state = "idle";
+      const send = this.sendAfter;
+      this.sendAfter = false;
       const text = (r.stdout ?? "").trim();
       if (r.code !== 0) return this.fail(r.stderr, cx);
       if (!text) return this.say("heard nothing", cx);
-      await this.type(text, cx);
+      await this.type(text, cx, send);
     });
   }
 
   // Type it key by key into the focused terminal, as if from the keyboard,
   // so programs see typing rather than a paste.
-  async type(text, cx) {
+  async type(text, cx, send = false) {
     const terminal = focused()?.terminal;
     if (!terminal) {
       await copy(text);
@@ -153,6 +163,7 @@ export default class Dictate extends View {
       return this.say("copied", cx);
     }
     for (const ch of typeable(text)) run("terminal.send_key", { keys: ch === " " ? "space" : ch, terminal });
+    if (send) cx.timer.after(SEND_DELAY_MS, () => run("terminal.send_key", { keys: "enter", terminal }));
     this.say(text.length > 40 ? text.slice(0, 39) + "…" : text, cx);
   }
 
@@ -160,6 +171,18 @@ export default class Dictate extends View {
     const why = (stderr ?? "").trim().split("\n").pop() || "dictation failed";
     notify({ title: "Dictation", body: why, level: "error" });
     this.say(why, cx);
+  }
+
+  send(cx) {
+    if (this.state !== "idle") {
+      this.sendAfter = true;
+      if (this.state === "recording") this.finish(cx);
+      else cx.notify();
+      return;
+    }
+    const terminal = focused()?.terminal;
+    if (!terminal) return this.say("click a terminal first", cx);
+    run("terminal.send_key", { keys: "enter", terminal });
   }
 
   hint() {
@@ -181,19 +204,28 @@ export default class Dictate extends View {
     } else if (this.state === "transcribing") {
       body = h_flex().gap(7).items_center().text_color(t.muted)
         .child(div().text_color(t.working).frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 90))
-        .child("transcribing…");
+        .child(this.sendAfter ? "transcribing, then sending…" : "transcribing…");
     } else {
       const label = this.message ?? (this.hovered ? this.hint() : null);
       body = h_flex().gap(7).items_center().text_color(this.hovered ? t.foreground : t.muted)
         .when(label !== null, (el) => el.child(div().max_w(320).truncate().child(label)))
         .child(icon("mic", this.hovered ? t.accent : t.muted));
     }
-    return h_flex().id("dictate").h(24).px(8).items_center().rounded(6).text_size(12)
+    const mic = h_flex().id("dictate").h(24).px(8).items_center().rounded(6).text_size(12)
       .on_hover((h, cx) => { this.hovered = h; cx.notify(); })
       .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.press(cx); })
       .on_window_mouse_up("left", (_e, cx) => this.release(cx))
       .on_mouse_down("right", (_e, cx) => this.cancel(cx))
       .child(body);
+    const on = this.sendHovered;
+    const send = h_flex().id("send").h(24).px(8).gap(5).items_center().rounded(6).text_size(12).cursor_pointer()
+      .tooltip("Press Enter in the focused terminal")
+      .text_color(on ? t.accent_foreground : t.foreground).bg(on ? t.accent : t.raised)
+      .on_hover((h, cx) => { this.sendHovered = h; cx.notify(); })
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => this.send(cx))
+      .child("Send").child(icon("send", on ? t.accent_foreground : t.foreground));
+    return h_flex().gap(2).px(3).items_center().child(mic).child(send);
   }
 }
 
