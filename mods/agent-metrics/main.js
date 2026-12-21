@@ -8,7 +8,7 @@ import { avatar, animated } from "./avatar.js";
 import { heroFor, heroSprite, FRAME_MS } from "./starwars.js";
 import { SCOPE_KEY, SCOPES, normDir, inScope } from "./scope.js";
 import { HIGH, detailOf, detailRows, winOf, kindOfApp, kindInfo, isCodex, fmt, moneyOf, costTip, sessionCost, acctName, acctKey, turnOf, wslPath, turnsLeft, age, normPath, matchSessions } from "./model.js";
-import { spaces, agents, terminals, panes, focused, exec, hc, appHome, home, window, theme, run, shared, setShared, settings, props as blockProps, openOverlay, closeOverlay } from "herdr";
+import { spaces, agents, terminals, panes, focused, exec, hc, appHome, home, window, theme, run, shared, setShared, settings, props as blockProps, openOverlay, closeOverlay, checking } from "herdr";
 
 // Feed for the Flow tab (agent-flow): the collector's message events, `to` resolved here by match().
 const FLOW_KEY = "flow.events", FLOW_HEARTBEAT_MS = 15000;
@@ -34,7 +34,9 @@ const scriptPath = () => wslPath(appHome()) + "/mods/agent-metrics/collect.py";
 // ~/.config/herdr-app), reading its own ~/.claude.
 const machineOf = (address) => { const i = (address ?? "").lastIndexOf("/"); return i > 0 ? address.slice(0, i) : null; };
 const REMOTE_MOD = '"${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods/agent-metrics"';
-const runOn = (machine, script, timeout) => exec("sh", ["-c", `exec python3 ${REMOTE_MOD}/${script}`], { on: machine, timeout });
+const shq = (x) => `'${String(x).replaceAll("'", `'\\''`)}'`;
+const runOn = (machine, script, timeout, args = []) => exec("sh", ["-c", `exec python3 ${REMOTE_MOD}/${script} ${args.map(shq).join(" ")}`], { on: machine, timeout });
+const LOC_MS = 60000; // loc.py: lines of code in the focused project
 const where = (machine) => machine ?? "this computer";
 // A collector's output with its machine on it: sessions say where they run, and a sender ("t7", an address
 // on that machine) gets the machine's prefix, as Herdr writes that terminal's address here.
@@ -104,6 +106,8 @@ export default class AgentMetrics extends View {
     });
     cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
     this.refresh(cx);
+    this.loc = null; this.locKey = null; this.locBusy = false;
+    cx.timer.every(LOC_MS, (cx) => this.refreshLoc(cx, true));
     this.quota = null; this.quotaError = null; this.quotaBusy = false;
     cx.timer.every(QUOTA_MS, (cx) => this.refreshQuota(cx));
     this.refreshQuota(cx);
@@ -112,6 +116,36 @@ export default class AgentMetrics extends View {
   // The machines with live terminals, this one first (null).
   machines() {
     return [null, ...new Set(terminals().filter((x) => x.state === "live").map((x) => machineOf(x.address)).filter(Boolean))];
+  }
+
+  // The focused terminal's project (folder, machine), whose lines of code the LINES OF CODE row counts.
+  locTarget() {
+    const f = focused();
+    const dir = f?.cwd ?? spaces().find((s) => s.active)?.folder;
+    return dir ? { dir, machine: machineOf(f?.terminal) ?? spaces().find((s) => s.active)?.machine ?? null } : null;
+  }
+
+  // loc.py for the focused project: every LOC_MS, and as soon as the focus moves to another folder.
+  refreshLoc(cx, again = false) {
+    const tg = this.locTarget();
+    const key = tg ? `${tg.machine ?? ""}|${tg.dir}` : null;
+    if (this.locBusy || (!again && key === this.locKey)) return;
+    if (key !== this.locKey) this.loc = null;
+    this.locKey = key;
+    if (!tg) return;
+    this.locBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await (tg.machine ? runOn(tg.machine, "loc.py", 90000, [tg.dir])
+          : exec("python3", [appHome() + "/mods/agent-metrics/loc.py", tg.dir], { timeout: 90000 }));
+        if (this.locKey === key) this.loc = r.code === 0 ? JSON.parse(r.stdout) : { error: (r.stderr || "count failed").trim().split("\n").pop() };
+      } catch (e) {
+        if (this.locKey === key) this.loc = { error: String(e?.message ?? e) };
+      }
+      this.locBusy = false;
+      cx.notify();
+      if (this.locKey !== key) this.refreshLoc(cx); // the focus moved while counting
+    });
   }
 
   // Account quota (quota.py): every QUOTA_MS, and on the QUOTA block's refresh click. Read on every machine
@@ -384,6 +418,19 @@ export default class AgentMetrics extends View {
         .child(cell(loading ? "…" : String(cfg.plugins), "PLUGINS", false, false, tips.plugins))
         .child(cell(loading ? "…" : String(cfg.mcp), "MCP", false, false, tips.mcp))
         .child(cell(loading ? "…" : String(cfg.hooks), "HOOKS", true, false, tips.hooks)))
+      .child((() => {
+        // LINES OF CODE: the focused terminal's git project, whatever the scope (loc.py)
+        const loc = this.loc;
+        const value = !loc ? "…" : loc.error ? "—" : loc.total.toLocaleString("en-US");
+        const lines = loc && !loc.error ? Object.entries(loc.by).map(([k, v]) => [k, v.toLocaleString("en-US")])
+          .concat([["files", String(loc.files)]]) : null;
+        const row = h_flex().id("loc-row").w_full().px(10).py(4).gap(8).items_center()
+          .tooltip(loc?.error ? `Lines of code: ${loc.error}` : loc ? `Non-blank lines of code in ${loc.root}, uncommitted files included` : "Counting…")
+          .child(div().flex_none().text_size(9).font_family(MONO).font_bold().text_color(fg).child("LINES OF CODE"))
+          .child(div().flex_1().min_w(0).truncate().text_size(9).font_family(MONO).font_bold().text_color(fg + "b3").child(loc?.repo ?? ""))
+          .child(div().flex_none().text_size(15).font_family(MONO).font_black().text_color(fg).child(value));
+        return div().border_t(2).border_color(fg).child(hov("hov-loc", row, loc?.repo ? `${loc.repo.toUpperCase()} · BY LANGUAGE` : "LINES OF CODE", lines));
+      })())
       .child(h_flex().border_t(2).border_color(fg).px(10).py(5).gap(6).items_center()
         .child(div().flex_none().text_size(9).font_family(MONO).font_bold().text_color(fg).child("SCOPE"))
         .children(SCOPES.map(([k, label, tip]) => {
@@ -436,8 +483,9 @@ export default class AgentMetrics extends View {
         .child(btn("d-close", "CLOSE", "Esc also closes", close)));
   }
 
-  render() {
+  render(cx) {
     if (this.role === "detail") return this.detail();
+    if (!checking()) this.refreshLoc(cx);
     const t = theme();
     const space = spaces().find((s) => s.active);
     const all = terminals();
