@@ -421,8 +421,8 @@ export default class AgentMetrics extends View {
       .child((() => {
         // LINES OF CODE: the focused terminal's git project, whatever the scope (loc.py)
         const loc = this.loc;
-        const value = !loc ? "…" : loc.error ? "—" : loc.total.toLocaleString("en-US");
-        const lines = loc && !loc.error ? Object.entries(loc.by).map(([k, v]) => [k, v.toLocaleString("en-US")])
+        const value = !loc ? "…" : loc.error ? "—" : loc.total.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+        const lines = loc && !loc.error ? Object.entries(loc.by).map(([k, v]) => [k, v.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",")])
           .concat([["files", String(loc.files)]]) : null;
         const row = h_flex().id("loc-row").w_full().px(10).py(4).gap(8).items_center()
           .tooltip(loc?.error ? `Lines of code: ${loc.error}` : loc ? `Non-blank lines of code in ${loc.root}, uncommitted files included` : "Counting…")
