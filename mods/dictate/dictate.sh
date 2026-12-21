@@ -32,7 +32,11 @@ case "${1:-}" in
     BIN=$(command -v whisper-cli || command -v whisper-cpp || true)
     [ -n "$BIN" ] || { echo "whisper-cli not found: sudo pacman -S whisper-cpp" >&2; exit 4; }
     [ -f "$MODEL" ] || { echo "model missing: $MODEL" >&2; exit 5; }
-    "$BIN" -m "$MODEL" -f "$WAV" -l en -nt -np -t "$(nproc)" 2>/dev/null \
+    # One thread per physical core: hyper-threads make whisper several times slower.
+    # The GPU, when ggml-vulkan or ggml-cuda is installed, is used by itself.
+    CORES=$(lscpu -p=core 2>/dev/null | grep -v '^#' | sort -u | wc -l)
+    [ "${CORES:-0}" -gt 0 ] || CORES=4
+    "$BIN" -m "$MODEL" -f "$WAV" -l en -nt -np -t "$CORES" 2>/dev/null \
       | sed -E 's/\[[A-Z_ ]+\]//g; s/\([a-z ]+\)//g; s/^[[:space:]]+//; s/[[:space:]]+$//' \
       | grep -v '^$' | tr '\n' ' ' | sed -E 's/ +$//'
     ;;
