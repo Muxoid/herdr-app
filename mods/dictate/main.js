@@ -13,7 +13,8 @@ import { exec, run, theme, focused, notify, appHome, keys, checking, nextCommand
 // The Send button beside it presses Enter in the focused terminal, for using
 // the mouse alone. While recording it stops, types what was said and sends it.
 // It floats over the bottom-right of the terminal area, beside the prompt.
-// The work is in dictate.sh beside this file.
+// The work is in dictate.sh beside this file. It keeps the model loaded for a while
+// after use; pointing at the mic starts loading it, so the first dictation is quick.
 
 const MAX_RECORDING_MS = 3 * 60 * 1000;
 // A press within this long of starting is the key's own auto-repeat kicking in
@@ -58,6 +59,12 @@ export default class Dictate extends View {
     cx.timer.after(5000, (cx) => {
       if (this.said === said) { this.message = null; cx.notify(); }
     });
+  }
+
+  warm(cx) {
+    if (this.state !== "idle" || Date.now() - (this.warmedAt ?? 0) < 60000) return;
+    this.warmedAt = Date.now();
+    cx.spawn(async () => { await exec(this.script, ["warm"]).catch(() => {}); });
   }
 
   toggle(cx) {
@@ -212,7 +219,7 @@ export default class Dictate extends View {
         .child(icon("mic", this.hovered ? t.accent : t.muted));
     }
     const mic = h_flex().id("dictate").h(24).px(8).items_center().rounded(6).text_size(12)
-      .on_hover((h, cx) => { this.hovered = h; cx.notify(); })
+      .on_hover((h, cx) => { this.hovered = h; if (h) this.warm(cx); cx.notify(); })
       .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.press(cx); })
       .on_window_mouse_up("left", (_e, cx) => this.release(cx))
       .on_mouse_down("right", (_e, cx) => this.cancel(cx))
