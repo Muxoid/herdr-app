@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { appHome, setShared, spaces, panes, agents, run, openOverlay, theme, window, shared, layout, settings, exec, checking } from "herdr";
+import { appHome, setShared, spaces, panes, agents, run, openOverlay, theme, window, shared, layout, settings, exec, hc, notify, checking } from "herdr";
 
 function livePane(p) {
   const loc = shared("hyperspace.locations")?.[p?.terminal];
@@ -104,6 +104,34 @@ export default class Tabs extends View {
     return null;
   }
 
+  // Plays the Godot project in the shown terminal's folder. On another machine it runs there and
+  // its picture comes here over SSH (play/play.sh).
+  play(space, cx) {
+    if (this.playing || !space) return;
+    const inTab = panes().filter(p => p.tab === space.tabs.find(c => c.active)?.id);
+    const pane = livePane(inTab.find(p => p.focused) ?? inTab.find(p => p.program?.agent) ?? inTab.find(p => p.cwd));
+    const folder = pane?.cwd ?? space.folder;
+    this.playing = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        let target = "";
+        if (space.machine) {
+          const list = JSON.parse((await hc(["machine", "ls", "--json"])).stdout).machines;
+          target = list.find(m => m.name === space.machine)?.target;
+          if (!target) throw new Error(`No SSH address for ${space.machine}`);
+        }
+        const r = await exec(`${appHome()}/mods/live-tabs/play/play.sh`, [target, folder], { timeout: 360000 });
+        if (r.code !== 0) throw new Error(r.stderr.trim().split("\n").pop() || "The game did not start");
+      } catch (e) {
+        notify({ title: "Could not play", body: String(e?.message ?? e), level: "error" });
+      } finally {
+        this.playing = false;
+        cx.notify();
+      }
+    });
+  }
+
   render(cx) {
     const t = theme();
     const space = spaces().find(p => p.active);
@@ -163,6 +191,11 @@ export default class Tabs extends View {
       .on_scroll_wheel(e => { if (Math.abs(e.delta.y) >= 1) run(e.delta.y > 0 ? "tab.prev" : "tab.next"); })
       .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().children(shown.map(item)))
       .child(button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
+      .child(h_flex().id("play-game").h(26).px(8).gap(5).flex_none().items_center().rounded(6).text_size(12).text_color(t.muted)
+        .hover(s => s.bg(t.hover)).on_mouse_down("left", stop).tooltip("Play the game in this worktree")
+        .on_click((_e, cx) => this.play(space, cx))
+        .child(this.playing ? svg("mods/workspace-chrome/spinner.svg").size(14).text_color(t.working).spin(900) : svg("mods/live-tabs/play.svg").size(14))
+        .child("Play"))
       .when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
       .when(enabled.includes("metrics"), el => el.child(panelButton("metrics", "Metrics", "mods/agent-metrics/metrics.svg")))
       .when(enabled.includes("flow"), el => el.child(panelButton("flow", "Swarm", "mods/agent-flow/flow.svg")))
